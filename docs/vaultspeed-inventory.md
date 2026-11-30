@@ -149,6 +149,14 @@ to release objects. Each rule is ID-based or requires exactly one candidate:
 | `source_name` | Source-level name equals the release object's name and type. |
 | `inferred_cross_source_*` | Links across sources have no source-level definition in the API. Their sources are inferred from the adjacent hubs' sources within the link's own source release; their satellites take the parent link's sources. |
 
+The name-based rules (`overview_id_name_tokens`, `satellite_parent` and the
+`inferred_cross_source_*` satellite rule) take each object type's table prefix from the
+project parameters `<TYPE>_TABLE_PREFIX` (for example `SAT_TABLE_PREFIX = SH`,
+`LNA_TABLE_PREFIX = LAS`), so customer naming conventions, multi-token prefixes and
+blank prefixes are handled. A type whose prefix parameter is missing is not matched by
+name. Object type codes such as `LNK`, `LND` and `SAT` in the script are VaultSpeed's
+fixed type identifiers, not table prefixes.
+
 Unmatched definitions are listed in `review_objects.csv` (`unresolved_source_definition`)
 rather than guessed; base objects without sources are listed as `no_source_lineage`.
 

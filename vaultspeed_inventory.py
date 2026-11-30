@@ -38,6 +38,9 @@ OBJECT_SOURCE_FIELDS = ['database_name', 'schema_name', 'object_name', 'object_t
 # Some VaultSpeed hosts sit behind Cloudflare, which rejects urllib's default
 # 'Python-urllib/x.y' User-Agent with HTTP 403 (error 1010) before the API sees the request.
 USER_AGENT = 'vaultspeed-inventory'
+# VaultSpeed object type codes (tab_type in /metadata/object-types), fixed across tenants.
+# They are not table-name prefixes: each tenant sets those per type in the project
+# parameters <CODE>_TABLE_PREFIX / <CODE>_TABLE_SUFFIX (see table_affixes).
 LINK_CODES = {'LNK', 'LND', 'NHL'}
 SAT_CODES = {'SAT', 'LKS', 'LDS'}
 # Parameter-derived objects (not listed by any object endpoint). Each rule was checked
@@ -576,12 +579,45 @@ def derived_objects(data, types, catalog, cross_source_names, physical_location,
     return result
 
 
-def name_tokens(name, source_name):
-    """Prefix plus sorted remaining tokens; overview names reorder the same tokens."""
+def table_affixes(parameters):
+    """{object type code: (prefix, suffix)} from the project parameters <CODE>_TABLE_PREFIX/_SUFFIX.
+
+    A type whose prefix parameter is absent is left out, so callers can tell "no prefix"
+    (blank value, present here as '') from "unknown" (missing key).
+    """
+    values = defaultdict(set)
+    for param in parameters:
+        values[param['parameter_code']].add(param.get('parameter_value') or '')
+    for code, found in values.items():
+        if code.endswith(('_TABLE_PREFIX', '_TABLE_SUFFIX')) and len(found) > 1:
+            raise InventoryError(f'Parameter {code} has conflicting values.')
+    affixes = {}
+    for code, found in values.items():
+        if code.endswith('_TABLE_PREFIX'):
+            tab_type = code[:-len('_TABLE_PREFIX')]
+            suffix = values.get(f'{tab_type}_TABLE_SUFFIX', {''})
+            affixes[tab_type] = (next(iter(found)), next(iter(suffix)))
+    return affixes
+
+
+def strip_prefix(name, prefix):
+    """Name without its configured table prefix; None when the name does not carry it."""
+    if not prefix:
+        return name
+    return name[len(prefix) + 1:] if name.startswith(prefix + '_') else None
+
+
+def name_tokens(name, source_name, prefix):
+    """Sorted tokens after the type's table prefix; overview names reorder the same tokens.
+
+    None when the prefix is unknown or the name does not carry it, so no match is made.
+    """
+    if prefix is None:
+        return None
     suffix = '_' + source_name
     base = name[:-len(suffix)] if source_name and name.endswith(suffix) else name
-    head, _, rest = base.partition('_')
-    return head, tuple(sorted(rest.split('_')))
+    rest = strip_prefix(base, prefix)
+    return None if rest is None else tuple(sorted(rest.split('_')))
 
 
 def source_lineage(api, data, result):
@@ -605,6 +641,13 @@ def source_lineage(api, data, result):
         raise InventoryError('Source parameters: expected a list.')
     for p in source_params:
         params[p.get('src_name')][p.get('parameter_code')] = p.get('parameter_value')
+    project_params = data.get('project_parameters')
+    if project_params is None:  # not collected with --no-derived-objects
+        project_params = api.get(f'/parameters/{vid}/project', paginated=False)
+    affixes = table_affixes(project_params)
+    def type_prefix(type_code):
+        return affixes[type_code][0] if type_code in affixes else None
+    prefix_by_desc = {desc: type_prefix(code) for desc, code in code_by_desc.items()}
 
     paths = [f'/source/release/{sv}/objects' for sv in releases]
     paths += [f'/source/release/{sv}/hubs/{tt}' for sv in releases for tt in type_ids]
@@ -640,11 +683,14 @@ def source_lineage(api, data, result):
     for name, obj in catalog.items():
         if name not in overview_names:
             for sv in set(obj.get('src_vs_ids') or []):
-                index[(obj['object_type'], sv, name_tokens(name, releases.get(sv, '')))].append(name)
+                tokens = name_tokens(name, releases.get(sv, ''), prefix_by_desc.get(obj['object_type']))
+                if tokens is not None:
+                    index[(obj['object_type'], sv, tokens)].append(name)
     for sid, d in defs.items():
         if sid not in resolved and sid in overview:
             o = overview[sid]
-            found = index.get((o['object_type'], d['src_vs_id'], name_tokens(o['table_name'], d['source_name'])), [])
+            tokens = name_tokens(o['table_name'], d['source_name'], prefix_by_desc.get(o['object_type']))
+            found = index.get((o['object_type'], d['src_vs_id'], tokens), []) if tokens is not None else []
             if len(found) == 1:
                 assign(sid, found[0], 'overview_id_name_tokens')
     # 3. Grouped link members: same link type and the same set of resolved DV hubs.
@@ -683,10 +729,11 @@ def source_lineage(api, data, result):
             continue
         parent = resolved.get(next(iter(found_parents)))
         short = catalog.get(parent, {}).get('table_short_name')
-        if not short:
+        sat_prefix = type_prefix(d['tab_code'])
+        if not short or sat_prefix is None:
             continue
-        prefix = f'{d["table_name"].partition("_")[0]}_{short}_'
-        found = [n for n, o in catalog.items() if n not in used and n.startswith(prefix)
+        head = f'{sat_prefix}_{short}_' if sat_prefix else f'{short}_'
+        found = [n for n, o in catalog.items() if n not in used and n.startswith(head)
                  and o['object_type'] == d['object_type'] and d['src_vs_id'] in (o.get('src_vs_ids') or [])]
         if len(found) == 1:
             assign(sid, found[0], 'satellite_parent')
@@ -727,10 +774,14 @@ def source_lineage(api, data, result):
         allowed = set(catalog[link].get('src_vs_ids') or [])
         feeds[link] = [dict(r, resolution='inferred_cross_source_adjacent_hubs')
                        for h in sorted(hubs) for r in feeds.get(h, []) if r['src_vs_id'] in allowed]
+    las_prefix, lna_prefix = type_prefix('LAS'), type_prefix('LNA')
+    link_bodies = {link: strip_prefix(link, lna_prefix) for link in lna_hubs} if lna_prefix is not None else {}
     for name in catalog:
-        if code(name) == 'LAS':
-            rest = name.partition('_')[2]
-            found = [link for link in lna_hubs if rest.startswith(link.partition('_')[2] + '_')]
+        if code(name) == 'LAS' and las_prefix is not None:
+            rest = strip_prefix(name, las_prefix)
+            if rest is None:
+                continue
+            found = [link for link, body in link_bodies.items() if body is not None and rest.startswith(body + '_')]
             if len(found) == 1:
                 feeds[name] = [dict(r, resolution='inferred_cross_source_parent_link') for r in feeds[found[0]]]
 

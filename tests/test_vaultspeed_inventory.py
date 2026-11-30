@@ -328,8 +328,34 @@ def lineage_fixture():
         '/source/sdvv/relationships/704': fk(700, 701),
         '/source/sdvv/relationships/705': fk(707, 701),
         '/source/sdvv/relationships/702': fk(707),
+        '/parameters/10/project': naming_parameters(),
     }
     return data, routes
+
+
+# Table prefixes as a customer sets them (VaultSpeed defaults would be HUB, SAT, LND, LNA, LAS).
+CUSTOMER_PREFIXES = {'HUB': 'H', 'SAT': 'SH', 'LND': 'LOBJ', 'LNA': 'LAS', 'LAS': 'SLAS'}
+
+
+def naming_parameters(prefixes=None):
+    rows = []
+    for code, prefix in (prefixes or CUSTOMER_PREFIXES).items():
+        rows += [{'parameter_code': f'{code}_TABLE_PREFIX', 'parameter_value': prefix or None},
+                 {'parameter_code': f'{code}_TABLE_SUFFIX', 'parameter_value': None}]
+    return rows
+
+
+def rename_prefixes(value, mapping):
+    """Copy of a fixture with every name carrying an old prefix renamed to the new prefix."""
+    if isinstance(value, dict):
+        return {k: rename_prefixes(v, mapping) for k, v in value.items()}
+    if isinstance(value, list):
+        return [rename_prefixes(v, mapping) for v in value]
+    if isinstance(value, str):
+        for old, new in mapping.items():
+            if value.startswith(old + '_'):
+                return (f'{new}_' if new else '') + value[len(old) + 1:]
+    return value
 
 
 class LineageTests(unittest.TestCase):
@@ -382,6 +408,55 @@ class LineageTests(unittest.TestCase):
         self.assertEqual(categories['unresolved_source_definition'], 1)
         rows = {r['object_name']: r for r in result['objects']}
         self.assertEqual(rows['SH_GROUP_SRC']['source_resolution'], 'unresolved')
+
+
+class NamingParameterTests(unittest.TestCase):
+    def test_affixes_distinguish_blank_from_absent(self):
+        affixes = inv.table_affixes(naming_parameters({'HUB': 'H', 'SAT': ''}) +
+                                    [{'parameter_code': 'SAT_TABLE_SUFFIX', 'parameter_value': None},
+                                     {'parameter_code': 'LNK_TABLE_SUFFIX', 'parameter_value': 'X'}])
+        self.assertEqual(affixes['HUB'], ('H', ''))
+        self.assertEqual(affixes['SAT'], ('', ''))
+        self.assertNotIn('LNK', affixes)  # suffix alone does not define the prefix
+
+    def test_conflicting_prefix_values_stop_the_run(self):
+        rows = naming_parameters({'HUB': 'H'}) + [{'parameter_code': 'HUB_TABLE_PREFIX', 'parameter_value': 'HUB'}]
+        with self.assertRaises(inv.InventoryError):
+            inv.table_affixes(rows)
+
+    def lineage_with_prefixes(self, prefixes):
+        data, routes = lineage_fixture()
+        mapping = {CUSTOMER_PREFIXES[code]: prefix for code, prefix in prefixes.items()}
+        data, routes = rename_prefixes(data, mapping), rename_prefixes(routes, mapping)
+        routes['/parameters/10/project'] = naming_parameters(prefixes)
+        api = RouteAPI(routes)
+        result = inv.transform(api, data, argparse.Namespace(dv_id=1, database=None, bdv_database=None,
+                                                            rdv_schema=None, bdv_schema=None))
+        return inv.source_lineage(api, data, result), {r['object_name']: r for r in result['objects']}
+
+    def test_multi_token_and_empty_prefixes_resolve_like_single_token_ones(self):
+        expected = {'hub_group_member': 2, 'overview_id': 2, 'overview_id_name_tokens': 1,
+                    'link_member_hub_set': 1, 'satellite_parent': 1}
+        for prefixes, las_name in (
+                ({'HUB': 'HUB_T', 'SAT': 'SAT_T', 'LND': 'LND_T', 'LNA': 'LNA_T', 'LAS': 'LAS_T'},
+                 'LAS_T_OTHER_GROUP_SRC'),
+                ({'HUB': '', 'SAT': '', 'LND': '', 'LNA': '', 'LAS': ''}, 'OTHER_GROUP_SRC')):
+            with self.subTest(prefixes=prefixes):
+                lineage, rows = self.lineage_with_prefixes(prefixes)
+                self.assertEqual(lineage['counts']['resolution_rules'], expected)
+                self.assertEqual(rows[las_name]['source_resolution'], 'inferred_cross_source_parent_link')
+
+    def test_unknown_prefix_leaves_name_rules_unresolved(self):
+        data, routes = lineage_fixture()
+        routes['/parameters/10/project'] = [r for r in naming_parameters() if not r['parameter_code'].startswith('SAT_')]
+        routes['/source/sdvv/relationships/703'] = []  # fetched once the name-token rule no longer resolves it
+        api = RouteAPI(routes)
+        result = inv.transform(api, data, argparse.Namespace(dv_id=1, database=None, bdv_database=None,
+                                                            rdv_schema=None, bdv_schema=None))
+        lineage = inv.source_lineage(api, data, result)
+        self.assertNotIn('satellite_parent', lineage['counts']['resolution_rules'])
+        self.assertNotIn('overview_id_name_tokens', lineage['counts']['resolution_rules'])
+        self.assertEqual(Counter(r['category'] for r in result['review'])['unresolved_source_definition'], 2)
 
 
 class CollectionTests(unittest.TestCase):
