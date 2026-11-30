@@ -459,6 +459,67 @@ class NamingParameterTests(unittest.TestCase):
         self.assertEqual(Counter(r['category'] for r in result['review'])['unresolved_source_definition'], 2)
 
 
+class ReleaseHistoryTests(unittest.TestCase):
+    """Three releases numbered as text ('2' < '10' < '10.1'); release '10' is selected."""
+    def build(self):
+        hub, sat = 'Hubs', 'Satellites on Hubs'
+        def obj(name, oid, kind=hub):
+            return {'table_name': name, 'tab_dv_vs_id': oid, 'object_type': kind}
+        def view(name, oid, generate=True):
+            return {'table_name': name, 'business_name': name.lower(), 'tab_dv_business_view_id': oid,
+                    'generate': generate, 'tab_type_desc': 'Business View Hubs'}
+        releases = [{'dv_id': 1, 'dv_vs_id': 12, 'vs_dv_number': '10.1'},
+                    {'dv_id': 1, 'dv_vs_id': 10, 'vs_dv_number': '2'},
+                    {'dv_id': 1, 'dv_vs_id': 11, 'vs_dv_number': '10'}]
+        routes = {
+            '/data-vault/1/releases': releases,
+            '/data-vaults/1/business-vaults/releases': [{'bv_vs_id': 20, 'dv_vs_id': 10}, {'bv_vs_id': 21, 'dv_vs_id': 11},
+                                                        {'bv_vs_id': 99, 'dv_vs_id': 500}],  # other vault's release
+            '/data-vaults/release/10/objects': [obj('H_KEEP', 1), obj('H_OLD', 2), obj('SH_GONE', 3, sat)],
+            '/data-vaults/release/11/objects': [obj('H_KEEP', 4), obj('H_NOT_GENERATED', 5)],
+            '/data-vaults/release/12/objects': [obj('H_KEEP', 6), obj('H_NEW', 7)],
+            '/business-vault/20/business-views': [view('H_OLD_VIEW', 30), view('H_DISABLED', 31, generate=False)],
+            '/business-vault/21/business-views': [view('H_KEEP_VIEW', 32)],
+        }
+        data = {'release': releases[2], 'object_types': [
+            {'tab_type_id': 2, 'tab_type_desc': hub, 'layer_type_short_name': 'FL'},
+            {'tab_type_id': 3, 'tab_type_desc': sat, 'layer_type_short_name': 'FL'}]}
+        expected = [{'schema_name': 'RDV', 'object_name': 'H_KEEP', 'object_type': 'BASE TABLE', 'layer': 'RDV',
+                     'vaultspeed_type': hub},
+                    {'schema_name': 'BDV', 'object_name': 'H_KEEP_VIEW', 'object_type': 'VIEW', 'layer': 'BDV',
+                     'vaultspeed_type': 'Business View Hubs'},
+                    {'schema_name': 'FMC', 'object_name': 'LOAD_CYCLE_INFO', 'object_type': 'BASE TABLE',
+                     'layer': 'FMC', 'vaultspeed_type': 'BVLCI'}]
+        result = {'objects': expected, 'schemas': {'RDV': 'RDV', 'BDV': 'BDV', 'FMC': 'FMC'}}
+        history = inv.release_history(RouteAPI(routes), data, result)
+        return history, {(r['schema_name'], r['object_name']): r for r in history['rows']}
+
+    def test_status_against_selected_release(self):
+        history, rows = self.build()
+        status = {k: r['history_status'] for k, r in rows.items()}
+        self.assertEqual(status, {
+            ('RDV', 'H_KEEP'): 'expected', ('BDV', 'H_KEEP_VIEW'): 'expected', ('FMC', 'LOAD_CYCLE_INFO'): 'expected',
+            ('RDV', 'H_NOT_GENERATED'): 'in_release_not_expected',
+            ('RDV', 'H_OLD'): 'absent_seen_in_earlier_release', ('RDV', 'SH_GONE'): 'absent_seen_in_earlier_release',
+            ('BDV', 'H_OLD_VIEW'): 'absent_seen_in_earlier_release',
+            ('RDV', 'H_NEW'): 'absent_seen_in_later_release_only'})
+        self.assertEqual(history['counts']['releases'], 3)
+        self.assertEqual(history['counts']['bv_releases'], 2)
+
+    def test_releases_are_ordered_numerically_not_as_text(self):
+        _, rows = self.build()
+        keep = rows[('RDV', 'H_KEEP')]
+        self.assertEqual((keep['first_release'], keep['last_release'], keep['release_count']), ('2', '10.1', 3))
+        self.assertEqual((keep['last_dv_vs_id'], keep['last_object_id']), (12, 6))
+        self.assertEqual(rows[('RDV', 'H_OLD')]['last_release'], '2')
+        self.assertEqual(rows[('FMC', 'LOAD_CYCLE_INFO')]['first_release'], '')  # derived; not in any catalog
+
+    def test_views_use_uppercased_business_names_and_skip_disabled_ones(self):
+        _, rows = self.build()
+        self.assertIn(('BDV', 'H_OLD_VIEW'), rows)
+        self.assertNotIn(('BDV', 'H_DISABLED'), rows)
+
+
 class CollectionTests(unittest.TestCase):
     def test_pagination_handles_server_cap_and_continues_until_empty(self):
         with tempfile.TemporaryDirectory() as tmp:

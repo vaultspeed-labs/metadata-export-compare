@@ -67,6 +67,7 @@ An output directory must be new. Failed API calls, ignored/repeating pagination,
 | `object_relationships.csv` | Qualified base-object → business-view relationships, and hub → link dependencies obtained from API adjacency IDs. Not complete satellite or column lineage. |
 | `review_objects.csv` | Catalog-only/status-sensitive definitions, disabled business views, and `unverified_configuration` settings, kept separate from expected objects. |
 | `source_overview_names.csv` | Source-oriented overview names absent from the physical object catalog. Informational records; these names are not added as physical expectations. |
+| `object_history.csv` | With `--release-history` only: every RDV/BDV object name defined by any release of the Data Vault, with first and last release seen and its status against the selected release (see [Release history](#release-history)). |
 | `manifest.json` | Release identity, schemas, counts, scope limitations, API evidence, and export checksums. |
 | `raw/` | Checksummed API responses and `snapshot.json` for live runs. Allows offline reproduction. |
 
@@ -166,6 +167,36 @@ three columns matched exactly for every RDV table. For the `SLAS_` satellites
 the INCR/INIT sources matched, but `stg_objects` listed every `EVENT` split where
 the export showed one each. The `LAS_` links had no source rows in the export
 to compare against. Treat `inferred_cross_source_*` rows accordingly.
+
+## Release history
+
+`--release-history` reads the object catalog of every release of the Data Vault
+(`/data-vaults/release/{dv_vs_id}/objects`) and the business views of every BV
+release (`/business-vault/{bv_vs_id}/business-views`, `generate = true` only), and
+writes one row per schema, object name and object type to `object_history.csv`.
+It adds one request per DV release and one per BV release: for a Data Vault with
+177 releases and 150 BV releases this took about four minutes.
+
+| `history_status` | Meaning |
+| --- | --- |
+| `expected` | In `expected_objects.csv` for the selected release. |
+| `in_release_not_expected` | In the selected release's metadata but not an expected object; the same names as `review_objects.csv`. |
+| `absent_seen_in_earlier_release` | Not in the selected release; defined by an earlier one. Candidates for objects retired in place, removed, or renamed. |
+| `absent_seen_in_later_release_only` | First defined after the selected release, for example not yet promoted. |
+
+The release object catalog leaves out objects that no longer have a source, even
+though VaultSpeed keeps them in the release metadata (retired in place). That is
+why these objects appear here as `absent_seen_in_earlier_release`, with the last
+release that still listed them. The API does not say whether such an object was
+retired in place, removed, or renamed, and it exposes no object id that stays the
+same across releases, so an old name cannot be linked to its new name. For a
+real Data Vault the history matched known cases: three SAP satellites last
+listed in the release before their successors were created, and hubs and links
+under their names from before a rename.
+
+Release numbers are returned as text and are ordered numerically (`99` before
+`108.1` before `164`). The physical schema of each row is the selected release's
+`SCHEMA_FL` / `SCHEMA_BV`, not the schema an earlier release used.
 
 ## Using the export
 

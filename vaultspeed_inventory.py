@@ -60,6 +60,9 @@ MEMBER_FIELDS = ['dv_vs_id', 'hub_group_id', 'group_tab_dv_id', 'group_hub_name'
                  'hub_tab_elements_id', 'status', 'source_hub_version_id',
                  'modeled_source_object', 'resolution']
 REVIEW_FIELDS = ['category', 'object_name', 'object_id', 'detail']
+HISTORY_FIELDS = ['schema_name', 'object_name', 'object_type', 'layer', 'vaultspeed_type', 'history_status',
+                  'selected_release', 'first_release', 'last_release', 'release_count',
+                  'last_dv_vs_id', 'last_object_id']
 DEPENDENCY_FIELDS = ['parent_database', 'parent_schema', 'parent_object',
                      'dependent_database', 'dependent_schema', 'dependent_object', 'relationship']
 
@@ -812,6 +815,87 @@ def source_lineage(api, data, result):
         'resolution_rules': dict(Counter(rule.values())), 'objects_without_sources': objects_without}}
 
 
+def release_sort_key(release):
+    """Order visible release numbers numerically ('99' < '108.1' < '164'); the API returns text."""
+    number = str(release.get('vs_dv_number', ''))
+    try:
+        return (0, tuple(int(part) for part in number.split('.')), release.get('dv_vs_id', 0))
+    except ValueError:
+        return (1, (), release.get('dv_vs_id', 0))
+
+
+def release_history(api, data, result):
+    """Every RDV/BDV object name any release of this Data Vault has defined, against the selected release.
+
+    The release object catalog drops objects that no longer have a source ("retired in place")
+    and objects removed from the model, so names absent from the selected release but seen in
+    an earlier one are the candidates for retired, removed and renamed objects. The API exposes
+    no stable object id across releases, so renames cannot be linked to their new names here.
+    """
+    dv_id, selected = data['release']['dv_id'], data['release']
+    releases = sorted(api.get(f'/data-vault/{dv_id}/releases'), key=release_sort_key)
+    if selected['dv_vs_id'] not in {r['dv_vs_id'] for r in releases}:
+        raise InventoryError('Selected release missing from the Data Vault release list.')
+    position = {r['dv_vs_id']: i for i, r in enumerate(releases)}
+    number = {r['dv_vs_id']: str(r['vs_dv_number']) for r in releases}
+    selected_pos = position[selected['dv_vs_id']]
+    bv_releases = [b for b in api.get(f'/data-vaults/{dv_id}/business-vaults/releases')
+                   if b.get('dv_vs_id') in position]
+    catalogs = api.get_many([f'/data-vaults/release/{r["dv_vs_id"]}/objects' for r in releases])
+    views = api.get_many([f'/business-vault/{b["bv_vs_id"]}/business-views' for b in bv_releases])
+
+    types = {}
+    for meta in data['object_types']:
+        if meta.get('tab_type_desc') and meta.get('tab_type_id', 0) > 0:
+            types.setdefault(meta['tab_type_desc'], meta)
+    schemas = result['schemas']
+    seen = {}  # (schema, name, object type) -> {'layer', 'vs_type', 'positions', 'last': (pos, dv_vs_id, id)}
+    def note(key, layer, vs_type, dv_vs_id, object_id):
+        entry = seen.setdefault(key, {'layer': layer, 'vs_type': vs_type, 'positions': set(), 'last': None})
+        pos = position[dv_vs_id]
+        entry['positions'].add(pos)
+        if entry['last'] is None or pos >= entry['last'][0]:
+            entry.update(layer=layer, vs_type=vs_type, last=(pos, dv_vs_id, object_id))
+    for release in releases:
+        vid = release['dv_vs_id']
+        for obj in catalogs[f'/data-vaults/release/{vid}/objects']:
+            meta = types.get(obj.get('object_type'))
+            if meta is None or meta.get('layer_type_short_name') not in ('FL', 'BV'):
+                continue  # unknown or non-vault type; not a physical RDV/BDV object
+            layer = 'RDV' if meta['layer_type_short_name'] == 'FL' else 'BDV'
+            note((schemas[layer], obj['table_name'], 'BASE TABLE'), layer, obj['object_type'], vid, obj.get('tab_dv_vs_id'))
+    for bv in bv_releases:
+        for view in views[f'/business-vault/{bv["bv_vs_id"]}/business-views']:
+            if view.get('generate') is True and view.get('business_name'):
+                note((schemas['BDV'], view['business_name'].upper(), 'VIEW'), 'BDV', view.get('tab_type_desc') or '',
+                     bv['dv_vs_id'], view.get('tab_dv_business_view_id'))
+
+    expected = {(r['schema_name'], r['object_name'], r['object_type']): r for r in result['objects']}
+    rows = []
+    for key in sorted(set(seen) | set(expected)):
+        entry, row = seen.get(key), expected.get(key)
+        positions = sorted(entry['positions']) if entry else []
+        if row is not None:
+            status = 'expected'
+        elif selected_pos in positions:
+            status = 'in_release_not_expected'
+        elif positions and positions[0] < selected_pos:
+            status = 'absent_seen_in_earlier_release'
+        else:
+            status = 'absent_seen_in_later_release_only'
+        last = entry['last'] if entry else None
+        rows.append({'schema_name': key[0], 'object_name': key[1], 'object_type': key[2],
+                     'layer': row['layer'] if row else entry['layer'],
+                     'vaultspeed_type': row['vaultspeed_type'] if row else entry['vs_type'],
+                     'history_status': status, 'selected_release': number[selected['dv_vs_id']],
+                     'first_release': number[releases[positions[0]]['dv_vs_id']] if positions else '',
+                     'last_release': number[last[1]] if last else '',
+                     'release_count': len(positions), 'last_dv_vs_id': last[1] if last else '',
+                     'last_object_id': last[2] if last else ''})
+    return {'rows': rows, 'counts': {'releases': len(releases), 'bv_releases': len(bv_releases),
+                                     'objects': len(rows), 'status': dict(Counter(r['history_status'] for r in rows))}}
+
+
 def csv_file(path, rows, fields):
     with path.open('w', encoding='utf-8', newline='') as handle:
         writer = csv.DictWriter(handle, fieldnames=fields)
@@ -841,6 +925,9 @@ def run_inventory(args, out, make_api):
         lineage = None if getattr(args, 'no_source_lineage', False) else source_lineage(api, data, result)
         if lineage:
             csv_file(stage / 'object_sources.csv', lineage['rows'], OBJECT_SOURCE_FIELDS)
+        history = release_history(api, data, result) if getattr(args, 'release_history', False) else None
+        if history:
+            csv_file(stage / 'object_history.csv', history['rows'], HISTORY_FIELDS)
         csv_file(stage / 'expected_objects.csv', result['objects'], EXPECTED_FIELDS)
         csv_file(stage / 'hub_group_members.csv', result['members'], MEMBER_FIELDS)
         csv_file(stage / 'review_objects.csv', result['review'], REVIEW_FIELDS)
@@ -857,6 +944,7 @@ def run_inventory(args, out, make_api):
             'database': args.database, 'bdv_database': args.bdv_database or args.database,
             'schemas': result['schemas'], 'counts': result['counts'],
             'source_lineage': lineage['counts'] if lineage else None,
+            'release_history': history['counts'] if history else None,
             'expected_objects': len(result['objects']), 'review_objects': len(result['review']),
             'membership_status_counts': dict(Counter(m['status'] for m in result['members'])),
             'scope': 'Modeled RDV core tables, BV cross-source core tables, generated business view aliases; '
@@ -877,7 +965,8 @@ def run_inventory(args, out, make_api):
             raise InventoryError('Output directory appeared during collection; choose another destination.')
         os.rename(stage, output)
     return {'output': output, 'expected_objects': len(result['objects']), 'counts': result['counts'],
-            'source_lineage': lineage['counts'] if lineage else None, 'review_objects': len(result['review'])}
+            'source_lineage': lineage['counts'] if lineage else None,
+            'release_history': history['counts'] if history else None, 'review_objects': len(result['review'])}
 
 
 def main(argv=None):
@@ -908,6 +997,9 @@ def main(argv=None):
                              'needed to replay snapshots taken without project parameters')
     parser.add_argument('--no-source-lineage', action='store_true',
                         help='Skip source-object lineage (needed to replay snapshots taken without it)')
+    parser.add_argument('--release-history', action='store_true',
+                        help='Also write object_history.csv: every object name in any release of this Data Vault, '
+                             'with first/last release seen (one catalog request per release)')
     args = parser.parse_args(argv)
     if args.dv_id is None and (not args.project or not args.data_vault):
         parser.error('Supply --project and --data-vault (or advanced --dv-id).')
@@ -928,6 +1020,8 @@ def main(argv=None):
         print(json.dumps(summary['counts'], sort_keys=True))
         if summary['source_lineage']:
             print('Source lineage: ' + json.dumps(summary['source_lineage'], sort_keys=True))
+        if summary['release_history']:
+            print('Release history: ' + json.dumps(summary['release_history'], sort_keys=True))
         print(f'{summary["review_objects"]} definitions need review; Snowflake deployment has not been checked.')
         return 0
     except (InventoryError, OSError, ValueError, KeyError, TypeError) as error:
