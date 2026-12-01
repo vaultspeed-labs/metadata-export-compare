@@ -48,6 +48,29 @@ chooses the newest release. Advanced ID alternatives remain available through
 `--dv-id`, `--dv-vs-id`, and `--bv-vs-id` for older snapshots and troubleshooting.
 Do not combine `--dv-id` with project/vault names.
 
+`--release-number latest` selects the Data Vault's highest release number.
+
+### Several Data Vaults or releases in one run
+
+`--target` runs one inventory per Data Vault and release in the project, for
+example one per environment:
+
+```bash
+python vaultspeed_inventory.py --project EDW --release-history --layers RDV,BDV \
+  --target EDW_DATAVAULT_DEV:latest:EDW_DATAVAULT_DEV \
+  --target EDW_DATAVAULT_UAT:122:EDW_DATAVAULT_UAT \
+  --target EDW_DATAVAULT_PROD:54:EDW_DATAVAULT_PROD \
+  --out exports/all-environments
+```
+
+Each target is `DATA_VAULT[:RELEASE[:DATABASE]]`; the release defaults to `latest`
+and the database label to `--database`. The output folder holds one complete
+inventory per target (`<data vault>_R<release>/`, each with its own manifest and
+`raw/` snapshot), `combined/` with each CSV stacked across targets, and
+`batch_manifest.json`. Every row starts with the Data Vault and release columns,
+so the combined files can be loaded into one table. Nothing is published unless
+every target succeeds. Each target's BV release must be unambiguous.
+
 Live snapshots include the project/vault lookup responses, so the same name-based
 command works for offline replay. Older snapshots without these responses require
 `--dv-id` (the recorded ID is in `manifest.json` or `expected_objects.csv`).
@@ -55,23 +78,59 @@ The manifest records the selected project, vault, DV release, and BV release.
 
 The default schema names come from the release parameters `SCHEMA_FL` and `SCHEMA_BV`. Override them using `--rdv-schema` / `--bdv-schema` when the target environment differs. Use `--bdv-database` if RDV and BDV reside in different databases. Schema and table names are used as returned by the API. Business-view names are uppercased, because the generated ETL creates them as quoted uppercase identifiers (for example business name `view_LAS_EVENT_CUSTOMER` becomes `"BDV"."VIEW_LAS_EVENT_CUSTOMER"`).
 
-An output directory must be new. Failed API calls, ignored/repeating pagination, inconsistent identities, unresolved `E` grouping members, ambiguous releases, and conflicting physical names stop the run before any inventory is published. Each live run collects a fresh snapshot rather than reusing previous requests.
+An output directory must be new. Failed API calls, ignored/repeating pagination, inconsistent identities, unresolved current (`E`/`N`) grouping members, ambiguous releases, and conflicting physical names stop the run before any inventory is published. Each live run collects a fresh snapshot rather than reusing previous requests.
 
 ## Output files
 
+Every CSV except `field_dictionary.csv` starts with the same seven columns, so files
+from several runs can be stacked: `data_vault_name`, `dv_id`, `dv_release_number`,
+`dv_vs_id`, `bv_release_name`, `bv_release_number`, `bv_vs_id`.
+
 | File | Contents |
 | --- | --- |
-| `expected_objects.csv` | One row per schema/object (with optional database label), with expected Snowflake type, VaultSpeed type, layer, release/object IDs, underlying object for aliases, the evidence basis, and the source objects feeding it (see [Source lineage](#source-lineage)). This is the main output: the expected RDV/BDV object list. |
-| `object_sources.csv` | One row per expected object and contributing source object: source name and release, source-level definition, modeled (split) object, physical source table, incremental/init/staging qualified names, and the matching rule. |
-| `hub_group_members.csv` | Original source hub → effective grouped hub mapping, source release and member IDs, status, and resolution. Includes `D` records without promoting them to physical expectations. |
-| `object_relationships.csv` | Qualified base-object → business-view relationships, and hub → link dependencies obtained from API adjacency IDs. Not complete satellite or column lineage. |
-| `review_objects.csv` | Catalog-only/status-sensitive definitions, disabled business views, and `unverified_configuration` settings, kept separate from expected objects. |
+| `expected_objects.csv` | One row per schema/object (with optional database label), with expected Snowflake type, VaultSpeed type, layer, object IDs, underlying object for views, the BDV views on each base table (`bdv_view_names`, blank when there is none), the evidence basis, and the source objects feeding it (see [Source lineage](#source-lineage)). This is the main output: the expected RDV/BDV object list. |
+| `object_sources.csv` | One row per expected object and contributing source object: the object's `tab_dv_vs_id` / `tab_dv_business_view_id`, source name and release, source-level definition, modeled (split) object, physical source table, incremental/init/staging qualified names, and the matching rule. |
+| `hub_group_members.csv` | Original source hub → effective grouped hub mapping, source release and member IDs, status, and resolution. `tab_dv_vs_id` is the grouped hub's, for joining to `expected_objects`. Includes `D` records without promoting them to physical expectations. |
+| `object_relationships.csv` | Parent → dependent pairs: base table → business view (`business_view_of`), hub → link (`link_references_hub`, from API adjacency IDs), hub or link → satellite (`satellite_of`, with source lineage only), LAS satellite → its temp table (`load_temp_table_of`). Both ends carry `tab_dv_vs_id` and `tab_dv_business_view_id`. |
+| `review_objects.csv` | Objects that are in the release metadata but not expected (see [Review categories](#review-categories)), disabled business views, unmatched source definitions, and `unverified_configuration` settings. |
 | `source_overview_names.csv` | Source-oriented overview names absent from the physical object catalog. Informational records; these names are not added as physical expectations. |
 | `object_history.csv` | With `--release-history` only: every RDV/BDV object name defined by any release of the Data Vault, with first and last release seen and its status against the selected release (see [Release history](#release-history)). |
+| `field_dictionary.csv` | Every field each API endpoint returned during the run (not only exported ones), with JSON types, how many records had a value, a sample value, and the CSV column it feeds (`exported_as`, blank if none). Nested lists appear as `parent[].field`. |
 | `manifest.json` | Release identity, schemas, counts, scope limitations, API evidence, and export checksums. |
 | `raw/` | Checksummed API responses and `snapshot.json` for live runs. Allows offline reproduction. |
 
-The inventory identifies each object by **`schema_name`, `object_name`**, with an optional caller-supplied `database_name`. `object_type` distinguishes expected tables and views. IDs remain in the export for traceability and are not interchangeable: `tab_dv_id`, `tab_dv_vs_id`, and `tab_src_dv_id` belong to different domains.
+`--layers RDV,BDV` leaves FMC rows out of the CSVs (any of `RDV`, `BDV`, `FMC`);
+relationship rows are kept only when both ends are kept. The counts in
+`manifest.json` still describe the whole release, and `expected_objects_written`
+gives the rows written.
+
+The inventory identifies each object by **`schema_name`, `object_name`**, with an optional caller-supplied `database_name`. `object_type` distinguishes expected tables and views. The IDs belong to different domains and are not interchangeable:
+
+| ID | Identifies |
+| --- | --- |
+| `dv_id` / `dv_vs_id` | A Data Vault / one release of it. |
+| `bv_vs_id` | One Business Vault release. |
+| `src_id` / `src_vs_id` | A source / one release of it. |
+| `tab_dv_id` | A hub or link across releases; it stays the same when the object is renamed. The API returns it only for hubs and links, so it is blank for other types. |
+| `tab_dv_vs_id` | An object in one DV release; new in every release. A view row carries its base table's value, and an LAS temp table its satellite's. |
+| `tab_dv_business_view_id` | A business view in one BV release. |
+| `tab_src_dv_id` / `tab_src_dv_vs_id` | A source-level definition (before grouping) / one release of it. |
+
+To join to `expected_objects`, use `tab_dv_vs_id` together with
+`tab_dv_business_view_id` (blank for tables), or schema and object name.
+
+### Review categories
+
+| `category` | Meaning |
+| --- | --- |
+| `retired_in_place` | A hub or link with status `D` in the release: it lost its last source, VaultSpeed keeps it in the model but generates nothing for it. It still exists in Snowflake with its history. Satellites have no status in the API; see [Release history](#release-history). |
+| `release_object_not_generated` | In the release object catalog but absent from the DV overview and not the target of a business view, so the release does not generate it. Typically retired in place; only some retired objects stay in the catalog. |
+| `overview_status` | The DV overview lists the object with a status other than current (blank, `E` or `N`). |
+| `blocked_object_with_generated_view` / `business_view_on_blocked_object` | An object with a non-current overview status whose business view still has `generate = true`. Neither is listed as expected. |
+| `disabled_business_view` | A business view with `generate = false`. |
+| `satellite_parent_ambiguous` | The satellite's source definitions point at more than one DV parent, so no `satellite_of` row is written. |
+| `unresolved_source_definition`, `source_object_not_found`, `no_source_lineage` | Source lineage gaps (see below). |
+| `unverified_configuration` | A setting the derived-object rules were not checked with. |
 
 ## What is expected to exist
 
@@ -98,7 +157,7 @@ Use `--no-derived-objects` to list only `api_metadata` rows, or to replay a snap
 
 **Check against generated code.** For a real release, the DDL creates the tables in the `RDV`, `BDV`, and `FMC` schemas, and the ETL creates the business views in `BDV`. Both were generated with VaultSpeed 8.0.3.2 and downloaded with `GET /generations/business-vault/release/{bv_vs_id}/download/name/{file_name}`. The export matched them exactly, with no differences in schema, name, or type. The review definitions appear in neither package, and neither contains PITs or bridges. Outside these schemas, the ETL also creates load procedures in a procedure schema and delta-firewall views in the source `*_DFV` schemas; both are out of scope.
 
-Grouping-member records include `E` members resolved by ID and `D` records retained as context. The remaining object-version catalog definitions are review records. Their presence in an API response is insufficient to classify them as current physical objects.
+Grouping-member records include current members resolved by ID and `D` records retained as context. VaultSpeed's status codes, on overview rows, hub-group members, hubs and links, are `E` existing, `N` new in this release (for example in the production release that first deployed a source), and `D` deleted from the source but kept in the model; the overview leaves the status blank for existing objects. `E` and `N` are treated alike. The remaining object-version catalog definitions are review records. Their presence in an API response is insufficient to classify them as current physical objects.
 
 Some source-oriented overview names differ from the generated names. For example, the overview contains `SH_CLIENT_CUSTOMER_CUSTOMER_SOURCE_A`, while the catalog and BV mapping identify `SH_CUSTOMER_SOURCE_A`. The script uses explicit BV target mappings to establish the latter's physical name; the expected inventory never infers modeled object names from prefixes or short names. (The parameter-derived temp tables apply `TEMP_TABLE_PREFIX` to names already established from the catalog.) (Source lineage uses constrained name rules only to attach sources to objects already established here; see below.)
 
@@ -143,7 +202,7 @@ to release objects. Each rule is ID-based or requires exactly one candidate:
 | Rule | Meaning |
 | --- | --- |
 | `overview_id` | The DV overview row carries the definition's ID and the generated name. |
-| `hub_group_member` | Explicit hub-group membership (`E` status), resolved by ID. |
+| `hub_group_member` | Explicit hub-group membership (`E` or `N` status), resolved by ID. |
 | `overview_id_name_tokens` | Overview ID whose source-oriented name reorders the generated name's tokens; unique within object type and source release. |
 | `link_member_hub_set` | A grouped link member: same link type and set of DV hubs as a resolved link in its source release (`_cross_source` when the group spans releases). Hubs come from `/source/sdvv/relationships/{id}`. |
 | `satellite_parent` | A satellite on a grouped parent: the only unassigned DV satellite of that type and source release named after the DV parent. |
@@ -161,6 +220,14 @@ fixed type identifiers, not table prefixes.
 Unmatched definitions are listed in `review_objects.csv` (`unresolved_source_definition`)
 rather than guessed; base objects without sources are listed as `no_source_lineage`.
 
+`satellite_of` rows in `object_relationships.csv` come from the same source-level
+definitions: each satellite definition references its parent hub or link definition
+(`/source/sdvv/relationships/{id}`), and both resolve to DV objects. A satellite on
+a link across sources takes the link matched by the parent-link name rule. This
+gives an orphan check that does not depend on Snowflake foreign keys.
+`manifest.json` counts the rows (`satellite_of`) and the expected satellites without
+one (`satellites_without_parent`).
+
 For a real release, every source-level definition resolved and every expected
 object had sources. Compared with a metadata export of the same release, all
 three columns matched exactly for every RDV table. For the `SLAS_` satellites
@@ -174,25 +241,40 @@ to compare against. Treat `inferred_cross_source_*` rows accordingly.
 (`/data-vaults/release/{dv_vs_id}/objects`) and the business views of every BV
 release (`/business-vault/{bv_vs_id}/business-views`, `generate = true` only), and
 writes one row per schema, object name and object type to `object_history.csv`.
-It adds one request per DV release and one per BV release: for a Data Vault with
-177 releases and 150 BV releases this took about four minutes.
+It adds one request per DV release and one per BV release, plus the hub and link
+id endpoints (`/data-vault/{dv_vs_id}/hubs`, `/naming/lnks`, `/naming/lnds`,
+`/naming/nhls`) for each release in which a missing hub or link was last seen. For
+a Data Vault with 177 releases and 150 BV releases this took about five minutes.
 
-| `history_status` | Meaning |
-| --- | --- |
-| `expected` | In `expected_objects.csv` for the selected release. |
-| `in_release_not_expected` | In the selected release's metadata but not an expected object; the same names as `review_objects.csv`. |
-| `absent_seen_in_earlier_release` | Not in the selected release; defined by an earlier one. Candidates for objects retired in place, removed, or renamed. |
-| `absent_seen_in_later_release_only` | First defined after the selected release, for example not yet promoted. |
+The statuses map to the cleanup categories (A expected, B retired in place, C
+removed earlier, D old name):
 
-The release object catalog leaves out objects that no longer have a source, even
-though VaultSpeed keeps them in the release metadata (retired in place). That is
-why these objects appear here as `absent_seen_in_earlier_release`, with the last
-release that still listed them. The API does not say whether such an object was
-retired in place, removed, or renamed, and it exposes no object id that stays the
-same across releases, so an old name cannot be linked to its new name. For a
-real Data Vault the history matched known cases: three SAP satellites last
-listed in the release before their successors were created, and hubs and links
-under their names from before a rename.
+| `history_status` | Category | Meaning | `related_object` |
+| --- | --- | --- | --- |
+| `expected` | A | In `expected_objects.csv` for the selected release. | |
+| `retired_in_place` | B | A hub or link with status `D` in the selected release: it lost its last source and VaultSpeed keeps it in the model without generating it. | |
+| `retired_in_place_inferred` | B | A satellite named after a retired hub or link: the satellite prefix (`SAT_`, `LKS_` or `LDS_TABLE_PREFIX`) followed by the parent's name without its own prefix, with no current hub or link matching the name more closely. Inferred from the name. | The retired parent |
+| `renamed` | D | A hub or link whose `tab_dv_id`, in the last release that listed it, belongs to a current object under another name. | The current name |
+| `merged_into_group` | D | A hub table under a source hub's original name, now loaded into a hub group. | The group hub |
+| `in_release_not_expected` | B or review | In the selected release's catalog but not an expected object, and not explained by the statuses above. | |
+| `absent_seen_in_earlier_release` | C (or B) | Not in the selected release; defined by an earlier one. Removed from the model, or a satellite retired on its own. | |
+| `absent_seen_in_later_release_only` | | First defined after the selected release, for example not yet promoted. | |
+
+`tab_dv_id` is VaultSpeed's id for an object across releases; it survives renames.
+The API returns it only for hubs (`/hubs`, `/hub-groups`) and links (`/naming/*`),
+together with each one's status (`E` or `N` current, `D` retired in place). Satellites,
+references and links across sources have neither, so a satellite is only matched
+to a retired parent by its name, and a renamed satellite appears as
+`absent_seen_in_earlier_release`. The release object catalog leaves out most
+retired objects, so they are found through the id endpoints and through the
+earlier releases that still listed them.
+
+For DEV release 164 of a real Data Vault (177 releases), the history listed 15
+retired hubs and links, 16 satellites inferred retired with them, 1 more catalog
+satellite not generated, 9 renames (for example `H_VISION_CARE_SALES_CONTACT`,
+now `H_CONTACT`), 4 source hubs merged into groups (`H_CLIENT_CONTACT` into
+`H_CONTACT`), and 401 other names from earlier releases. The 32 retired objects
+compare with 35 found by querying VaultSpeed's repository directly.
 
 Release numbers are returned as text and are ordered numerically (`99` before
 `108.1` before `164`). The physical schema of each row is the selected release's
@@ -225,4 +307,4 @@ From the repository root:
 python -m unittest discover -s tests -q
 ```
 
-Tests cover grouping IDs/statuses, layer classification, source/generated naming differences, disabled views, tables without aliases, historical definitions, collisions, optional database labels, pagination, snapshot integrity, failure before publishing partial results, parameter-derived temp and FMC tables (including disabled FMC and unverified settings), and each source-lineage rule (including ambiguous candidates left unresolved).
+Tests cover grouping IDs/statuses, layer classification, source/generated naming differences, disabled views, tables without aliases, historical definitions, collisions, optional database labels, pagination, snapshot integrity, failure before publishing partial results, parameter-derived temp and FMC tables (including disabled FMC and unverified settings), each source-lineage rule (including ambiguous candidates left unresolved), table prefixes from parameters, satellite parents, the release context columns and join ids, `--layers`, batch mode, the field dictionary, and every release-history status.

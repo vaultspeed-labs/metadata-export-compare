@@ -106,7 +106,7 @@ When you receive a new version of the script, upload it over the old file. The p
 
 The handler below uses the configured VaultSpeed API base URL, including its API path prefix if present. Its hostname must match the egress rule in step 3. Do not append `/login`; the supplied script does that itself.
 
-The handler imports the supplied module without calling `main()`. It passes parameters directly to `collect()`, `transform()`, and optionally `source_lineage()`, avoiding command-line parsing, `.env` files, token files, and process-wide environment changes.
+The handler imports the supplied module without calling `main()`. It calls `build_tables()`, the same function the command line uses to produce its CSV files, avoiding command-line parsing, `.env` files, token files, and process-wide environment changes. The run document therefore holds the same tables and columns as the CSV export.
 
 ```sql
 CREATE OR REPLACE PROCEDURE TOOLS_DB.VAULTSPEED_QA.VAULTSPEED_INVENTORY(
@@ -115,7 +115,9 @@ CREATE OR REPLACE PROCEDURE TOOLS_DB.VAULTSPEED_QA.VAULTSPEED_INVENTORY(
     RELEASE_NUMBER VARCHAR,
     DEPLOYMENT_DATABASE VARCHAR,
     BV_RELEASE_NAME VARCHAR DEFAULT NULL,
-    INCLUDE_SOURCE_LINEAGE BOOLEAN DEFAULT FALSE
+    INCLUDE_SOURCE_LINEAGE BOOLEAN DEFAULT TRUE,
+    INCLUDE_RELEASE_HISTORY BOOLEAN DEFAULT TRUE,
+    LAYERS VARCHAR DEFAULT 'RDV,BDV'
 )
 RETURNS VARIANT
 LANGUAGE PYTHON
@@ -146,7 +148,8 @@ RUNS_TABLE = 'TOOLS_DB.VAULTSPEED_QA.INVENTORY_RUNS'
 SNAPSHOT_STAGE = '@TOOLS_DB.VAULTSPEED_QA.INVENTORY_SNAPSHOTS'
 
 def run(session, project_name, data_vault_name, release_number,
-        deployment_database, bv_release_name, include_source_lineage):
+        deployment_database, bv_release_name, include_source_lineage,
+        include_release_history, layers):
     for label, value in (
         ('Project name', project_name),
         ('Data Vault name', data_vault_name),
@@ -162,6 +165,9 @@ def run(session, project_name, data_vault_name, release_number,
         database=deployment_database, bdv_database=None,
         rdv_schema=None, bdv_schema=None,
         no_derived_objects=False,
+        no_source_lineage=not include_source_lineage,
+        release_history=bool(include_release_history),
+        layers=layers,
     )
 
     run_id = str(uuid.uuid4())
@@ -172,9 +178,9 @@ def run(session, project_name, data_vault_name, release_number,
     with tempfile.TemporaryDirectory(dir='/tmp') as work_dir:
         raw_dir = Path(work_dir) / 'raw'
         api = inventory.LiveAPI(BASE_URL, token, raw_dir, page_size=500, workers=4)
-        data = inventory.collect(api, args)
-        result = inventory.transform(api, data, args)
-        lineage = inventory.source_lineage(api, data, result) if include_source_lineage else None
+        built = inventory.build_tables(api, args)
+        data, result = built['data'], built['result']
+        lineage, history = built['lineage'], built['history']
 
         document = {
             'run_id': run_id,
@@ -191,9 +197,14 @@ def run(session, project_name, data_vault_name, release_number,
             'deployment_verified': False,
             'complete_for_all_snowflake_objects': False,
             'derived_objects_verified_config': inventory.VERIFIED_CONFIG,
-            'result': result,
-            'object_sources': lineage['rows'] if lineage else None,
+            'context': built['context'],
+            'layers_written': list(built['layers']),
+            'schemas': result['schemas'],
+            'counts': result['counts'],
             'source_lineage': lineage['counts'] if lineage else None,
+            'release_history': history['counts'] if history else None,
+            # One array of row objects per CSV file, keyed by file name without .csv.
+            'tables': {name: rows for name, (fields, rows) in built['tables'].items()},
             # Request evidence without response bodies; the bodies are in the snapshot zip.
             'endpoint_evidence': {
                 path: {k: v for k, v in record.items() if k != 'data'}
@@ -220,8 +231,10 @@ def run(session, project_name, data_vault_name, release_number,
         'run_id': run_id,
         'expected_objects': len(result['objects']),
         'review_objects': len(result['review']),
+        'context': built['context'],
         'counts': result['counts'],
         'source_lineage': lineage['counts'] if lineage else None,
+        'release_history': history['counts'] if history else None,
         'snapshot_location': document['snapshot_location'],
         'deployment_verified': False,
     }
@@ -233,11 +246,13 @@ The handler writes to fixed destinations using the procedure owner's privileges.
 Notes on the handler:
 
 - **Derived objects** (the BV temp tables for links-across-sources satellites and the FMC tables) are always included, as in the command-line default. They need two extra GETs (`/parameters/{release}/project` and `/system`). See "What is expected to exist" in [vaultspeed-inventory.md](vaultspeed-inventory.md#what-is-expected-to-exist) for their caveats.
-- **Source lineage** is off by default. With `INCLUDE_SOURCE_LINEAGE = TRUE`, the run adds roughly 1,000 GET requests, four at a time; a release with ~1,700 objects took a few minutes from a workstation. Without it, a run makes about 100 requests.
-- **Size:** for a release with ~1,700 objects and lineage, the run document was about 6 MB of JSON and the snapshot zip under 1 MB. The document must stay within Snowflake's maximum `VARIANT` size for your account.
+- **Source lineage** (on by default) adds roughly 1,500 GET requests, four at a time; a release with ~1,700 objects took a few minutes from a workstation. It is also what produces the `satellite_of` relationships. Without it, a run makes about 100 requests.
+- **Release history** (on by default) adds one request per DV release and one per BV release, plus a few per release in which a renamed hub or link was last seen. For a Data Vault with 177 releases this took about five minutes.
+- **Layers** defaults to `RDV,BDV`, leaving the FMC tables out of the tables; pass `'RDV,BDV,FMC'` to keep them.
+- **Size:** for a release with ~1,700 objects, lineage and history, the run document is a few MB of JSON and the snapshot zip several MB. The document must stay within Snowflake's maximum `VARIANT` size for your account; if it does not, turn off release history for that call.
 - **Uploading a snapshot:** if `session.file.put` is not permitted in your environment, remove that call and the `snapshot_location` entries; the table row still holds the results and request checksums, but not the response bodies.
 
-This example uses the release's `SCHEMA_FL` and `SCHEMA_BV` values and one optional deployment database label for both layers. To expose the script's schema overrides, separate BDV database, release-name selection, or `--no-derived-objects`, extend the procedure parameters and handler deliberately.
+`RELEASE_NUMBER` accepts `'latest'` for the Data Vault's highest release number. This example uses the release's `SCHEMA_FL` and `SCHEMA_BV` values and one optional deployment database label for both layers. To expose the script's schema overrides, separate BDV database, release-name selection, or `--no-derived-objects`, extend the procedure parameters and handler deliberately.
 
 The table stores structured results; the stage stores the raw snapshot. The procedure does **not** create the command-line export's CSV files or `manifest.json`. Its run document carries release identity and key scope flags, but is a separate output contract.
 
@@ -277,12 +292,14 @@ CALL TOOLS_DB.VAULTSPEED_QA.VAULTSPEED_INVENTORY(
 
 Replace these illustrative values with the selected VaultSpeed project, Data Vault, release number, and deployment database. Names match exactly, including case. The database argument is a caller-supplied output label; it does not select a VaultSpeed release or verify deployment. Pass SQL `NULL` to leave that label blank.
 
-If the script reports multiple associated BV releases, pass the exact BV release name as the fifth argument. To include source lineage, pass `TRUE` as the sixth:
+If the script reports multiple associated BV releases, pass the exact BV release name as the fifth argument. The sixth to eighth arguments switch source lineage and release history off, or choose the layers. Call the procedure once per environment, each with its own Data Vault:
 
 ```sql
-CALL TOOLS_DB.VAULTSPEED_QA.VAULTSPEED_INVENTORY(
-    'MY_PROJECT', 'MY_DATAVAULT', '42', 'MY_DATAVAULT_DB', NULL, TRUE
-);
+CALL TOOLS_DB.VAULTSPEED_QA.VAULTSPEED_INVENTORY('EDW', 'EDW_DATAVAULT_DEV', 'latest', 'EDW_DATAVAULT_DEV');
+CALL TOOLS_DB.VAULTSPEED_QA.VAULTSPEED_INVENTORY('EDW', 'EDW_DATAVAULT_UAT', 'latest', 'EDW_DATAVAULT_UAT');
+CALL TOOLS_DB.VAULTSPEED_QA.VAULTSPEED_INVENTORY('EDW', 'EDW_DATAVAULT_PROD', 'latest', 'EDW_DATAVAULT_PROD');
+-- Without lineage and history (about 100 requests):
+CALL TOOLS_DB.VAULTSPEED_QA.VAULTSPEED_INVENTORY('EDW', 'EDW_DATAVAULT_DEV', '164', 'EDW_DATAVAULT_DEV', NULL, FALSE, FALSE);
 ```
 
 A successful call returns the run ID, counts, and snapshot location. A failed collection or transformation raises an error and inserts no run row. Each call fetches a fresh snapshot.
@@ -293,57 +310,153 @@ List successful runs:
 
 ```sql
 SELECT RUN_ID, COLLECTED_AT,
-       DOCUMENT:release:vs_dv_number::VARCHAR AS DV_RELEASE,
-       DOCUMENT:bv_release:bv_vs_name::VARCHAR AS BV_RELEASE,
-       DOCUMENT:result:counts AS COUNTS,
-       DOCUMENT:source_lineage AS SOURCE_LINEAGE
+       DOCUMENT:context:data_vault_name::VARCHAR AS DATA_VAULT_NAME,
+       DOCUMENT:context:dv_release_number::VARCHAR AS DV_RELEASE,
+       DOCUMENT:context:bv_release_name::VARCHAR AS BV_RELEASE,
+       DOCUMENT:counts AS COUNTS,
+       DOCUMENT:release_history AS RELEASE_HISTORY
 FROM TOOLS_DB.VAULTSPEED_QA.INVENTORY_RUNS
 ORDER BY COLLECTED_AT DESC;
 ```
 
-Use the run ID returned by the call to list the expected objects. These columns match `expected_objects.csv` from the command-line export:
+`DOCUMENT:tables` holds one array per CSV file of the command-line export
+(`expected_objects`, `object_sources`, `hub_group_members`, `object_relationships`,
+`review_objects`, `object_history`, `source_overview_names`, `field_dictionary`),
+with the same column names. The views below flatten the most recent run of each
+Data Vault and release; drop the `LATEST_RUNS` join to see every run.
 
 ```sql
-SELECT
-    o.value:database_name::VARCHAR AS DATABASE_NAME,
-    o.value:schema_name::VARCHAR AS SCHEMA_NAME,
-    o.value:object_name::VARCHAR AS OBJECT_NAME,
-    o.value:object_type::VARCHAR AS OBJECT_TYPE,
-    o.value:layer::VARCHAR AS LAYER,
-    o.value:vaultspeed_type::VARCHAR AS VAULTSPEED_TYPE,
-    o.value:underlying_object::VARCHAR AS UNDERLYING_OBJECT,
-    o.value:expected_basis::VARCHAR AS EXPECTED_BASIS,
-    o.value:basis_type::VARCHAR AS BASIS_TYPE,
-    o.value:incr_source_objects::VARCHAR AS INCR_SOURCE_OBJECTS,
-    o.value:init_source_objects::VARCHAR AS INIT_SOURCE_OBJECTS,
-    o.value:stg_objects::VARCHAR AS STG_OBJECTS,
-    o.value:source_resolution::VARCHAR AS SOURCE_RESOLUTION
-FROM TOOLS_DB.VAULTSPEED_QA.INVENTORY_RUNS r,
-     LATERAL FLATTEN(INPUT => r.DOCUMENT:result:objects) o
-WHERE r.RUN_ID = '<run ID returned by CALL>'
-ORDER BY SCHEMA_NAME, OBJECT_NAME;
+CREATE OR REPLACE VIEW TOOLS_DB.VAULTSPEED_QA.LATEST_RUNS AS
+SELECT RUN_ID, COLLECTED_AT, DOCUMENT
+FROM TOOLS_DB.VAULTSPEED_QA.INVENTORY_RUNS
+QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY DOCUMENT:context:data_vault_name, DOCUMENT:context:dv_release_number
+    ORDER BY COLLECTED_AT DESC) = 1;
+
+-- Every table as rows of VARIANT, for ad hoc use.
+CREATE OR REPLACE VIEW TOOLS_DB.VAULTSPEED_QA.INVENTORY_ROWS AS
+SELECT r.RUN_ID, t.key::VARCHAR AS TABLE_NAME, x.value AS ROW_DATA
+FROM TOOLS_DB.VAULTSPEED_QA.LATEST_RUNS r,
+     LATERAL FLATTEN(INPUT => r.DOCUMENT:tables) t,
+     LATERAL FLATTEN(INPUT => t.value) x;
+
+CREATE OR REPLACE VIEW TOOLS_DB.VAULTSPEED_QA.EXPECTED_OBJECTS AS
+SELECT RUN_ID,
+       ROW_DATA:data_vault_name::VARCHAR AS DATA_VAULT_NAME,
+       ROW_DATA:dv_release_number::VARCHAR AS DV_RELEASE_NUMBER,
+       ROW_DATA:bv_release_number::VARCHAR AS BV_RELEASE_NUMBER,
+       ROW_DATA:database_name::VARCHAR AS DATABASE_NAME,
+       ROW_DATA:schema_name::VARCHAR AS SCHEMA_NAME,
+       ROW_DATA:object_name::VARCHAR AS OBJECT_NAME,
+       ROW_DATA:object_type::VARCHAR AS OBJECT_TYPE,
+       ROW_DATA:layer::VARCHAR AS LAYER,
+       ROW_DATA:vaultspeed_type::VARCHAR AS VAULTSPEED_TYPE,
+       ROW_DATA:tab_dv_vs_id::NUMBER AS TAB_DV_VS_ID,
+       TRY_TO_NUMBER(ROW_DATA:tab_dv_id::VARCHAR) AS TAB_DV_ID,
+       TRY_TO_NUMBER(ROW_DATA:tab_dv_business_view_id::VARCHAR) AS TAB_DV_BUSINESS_VIEW_ID,
+       ROW_DATA:underlying_schema::VARCHAR AS UNDERLYING_SCHEMA,
+       ROW_DATA:underlying_object::VARCHAR AS UNDERLYING_OBJECT,
+       ROW_DATA:bdv_view_names::VARCHAR AS BDV_VIEW_NAMES,
+       ROW_DATA:basis_type::VARCHAR AS BASIS_TYPE,
+       ROW_DATA:incr_source_objects::VARCHAR AS INCR_SOURCE_OBJECTS,
+       ROW_DATA:stg_objects::VARCHAR AS STG_OBJECTS
+FROM TOOLS_DB.VAULTSPEED_QA.INVENTORY_ROWS
+WHERE TABLE_NAME = 'expected_objects';
+
+CREATE OR REPLACE VIEW TOOLS_DB.VAULTSPEED_QA.OBJECT_HISTORY AS
+SELECT RUN_ID,
+       ROW_DATA:data_vault_name::VARCHAR AS DATA_VAULT_NAME,
+       ROW_DATA:dv_release_number::VARCHAR AS DV_RELEASE_NUMBER,
+       ROW_DATA:schema_name::VARCHAR AS SCHEMA_NAME,
+       ROW_DATA:object_name::VARCHAR AS OBJECT_NAME,
+       ROW_DATA:object_type::VARCHAR AS OBJECT_TYPE,
+       ROW_DATA:vaultspeed_type::VARCHAR AS VAULTSPEED_TYPE,
+       ROW_DATA:history_status::VARCHAR AS HISTORY_STATUS,
+       TRY_TO_NUMBER(ROW_DATA:tab_dv_id::VARCHAR) AS TAB_DV_ID,
+       ROW_DATA:related_object::VARCHAR AS RELATED_OBJECT,
+       ROW_DATA:first_release::VARCHAR AS FIRST_RELEASE,
+       ROW_DATA:last_release::VARCHAR AS LAST_RELEASE
+FROM TOOLS_DB.VAULTSPEED_QA.INVENTORY_ROWS
+WHERE TABLE_NAME = 'object_history';
+
+-- Retired in place: hubs and links with status D, plus catalog objects the release does not generate.
+CREATE OR REPLACE VIEW TOOLS_DB.VAULTSPEED_QA.RETIRED_OBJECTS AS
+SELECT RUN_ID,
+       ROW_DATA:data_vault_name::VARCHAR AS DATA_VAULT_NAME,
+       ROW_DATA:dv_release_number::VARCHAR AS DV_RELEASE_NUMBER,
+       ROW_DATA:object_name::VARCHAR AS OBJECT_NAME,
+       ROW_DATA:category::VARCHAR AS CATEGORY,
+       ROW_DATA:object_id::VARCHAR AS OBJECT_ID,
+       ROW_DATA:detail::VARCHAR AS DETAIL
+FROM TOOLS_DB.VAULTSPEED_QA.INVENTORY_ROWS
+WHERE TABLE_NAME = 'review_objects'
+  AND ROW_DATA:category::VARCHAR IN ('retired_in_place', 'release_object_not_generated');
 ```
 
-The source columns are blank unless the run included source lineage. `BASIS_TYPE` separates objects the API lists (`api_metadata`) from tables derived from parameters (`parameter_rule`); see the readme for the difference.
+### Reference classification query
 
-Other arrays in the document can be expanded in the same way:
+This query classifies every table and view in one environment's RDV and BDV
+schemas against the latest run for that environment's Data Vault, applying the
+rules in order; the first match wins. Replace the database and Data Vault names.
+The categories follow the cleanup review (A expected, B retired in place, C
+removed earlier, D old name of a renamed object, E delta backup, F migration work
+table, G not VaultSpeed). It is a starting point: check its results against
+your own knowledge of each environment before acting on them.
 
-| Path | Contents |
-| --- | --- |
-| `result:objects` | Expected objects (`expected_objects.csv`) |
-| `object_sources` | One row per object and source object (`object_sources.csv`); null without lineage |
-| `result:members` | Original source hub to grouped hub membership (`hub_group_members.csv`) |
-| `result:dependencies` | Business-view, hub/link, and temp-table relationships (`object_relationships.csv`) |
-| `result:review` | Definitions and settings that require review (`review_objects.csv`) |
-| `result:overview_variants` | Source-oriented names not added as physical expectations |
+```sql
+SET (DB, DV) = ('EDW_DATAVAULT_DEV', 'EDW_DATAVAULT_DEV');
+SET TABLES_VIEW = $DB || '.INFORMATION_SCHEMA.TABLES';
+
+WITH actual AS (
+    SELECT TABLE_SCHEMA AS SCHEMA_NAME, TABLE_NAME AS OBJECT_NAME,
+           IFF(TABLE_TYPE = 'VIEW', 'VIEW', 'BASE TABLE') AS OBJECT_TYPE, ROW_COUNT
+    FROM IDENTIFIER($TABLES_VIEW)
+    WHERE TABLE_SCHEMA IN (SELECT DISTINCT SCHEMA_NAME FROM TOOLS_DB.VAULTSPEED_QA.EXPECTED_OBJECTS
+                           WHERE DATA_VAULT_NAME = $DV AND LAYER IN ('RDV', 'BDV'))
+),
+expected AS (SELECT * FROM TOOLS_DB.VAULTSPEED_QA.EXPECTED_OBJECTS WHERE DATA_VAULT_NAME = $DV),
+history AS (SELECT * FROM TOOLS_DB.VAULTSPEED_QA.OBJECT_HISTORY WHERE DATA_VAULT_NAME = $DV),
+retired AS (SELECT DISTINCT OBJECT_NAME FROM TOOLS_DB.VAULTSPEED_QA.RETIRED_OBJECTS WHERE DATA_VAULT_NAME = $DV)
+SELECT a.SCHEMA_NAME, a.OBJECT_NAME, a.OBJECT_TYPE, a.ROW_COUNT,
+       CASE
+           WHEN a.OBJECT_NAME LIKE '%\\_DO\\_NOT\\_USE' ESCAPE '\\' THEN '0 already deprecated'
+           WHEN e.OBJECT_NAME IS NOT NULL THEN 'A expected'
+           WHEN r.OBJECT_NAME IS NOT NULL OR h.HISTORY_STATUS = 'retired_in_place' THEN 'B retired in place'
+           WHEN h.HISTORY_STATUS = 'retired_in_place_inferred'
+               THEN 'B retired in place with ' || h.RELATED_OBJECT || ' (inferred from the name)'
+           WHEN REGEXP_LIKE(a.OBJECT_NAME, '.*_V[0-9]+(_DELETE)?') THEN 'E delta backup (check the task id)'
+           WHEN a.OBJECT_NAME LIKE 'TMP\\_%' ESCAPE '\\' AND a.SCHEMA_NAME LIKE '%RDV%' THEN 'F migration work table'
+           WHEN h.HISTORY_STATUS = 'renamed' THEN 'D old name of ' || h.RELATED_OBJECT
+           WHEN h.HISTORY_STATUS = 'merged_into_group' THEN 'D source hub merged into ' || h.RELATED_OBJECT
+           WHEN h.HISTORY_STATUS = 'absent_seen_in_earlier_release'
+               THEN 'C removed earlier, or B (last in release ' || h.LAST_RELEASE || ')'
+           WHEN h.HISTORY_STATUS IS NOT NULL THEN 'review: ' || h.HISTORY_STATUS
+           ELSE 'G not VaultSpeed'
+       END AS CATEGORY,
+       h.LAST_RELEASE, e.BDV_VIEW_NAMES
+FROM actual a
+LEFT JOIN expected e ON e.SCHEMA_NAME = a.SCHEMA_NAME AND e.OBJECT_NAME = a.OBJECT_NAME
+                    AND e.OBJECT_TYPE = a.OBJECT_TYPE
+LEFT JOIN history h ON h.SCHEMA_NAME = a.SCHEMA_NAME AND h.OBJECT_NAME = a.OBJECT_NAME
+                   AND h.OBJECT_TYPE = a.OBJECT_TYPE
+LEFT JOIN retired r ON r.OBJECT_NAME = a.OBJECT_NAME AND a.OBJECT_TYPE = 'BASE TABLE'
+ORDER BY CATEGORY, a.SCHEMA_NAME, a.OBJECT_NAME;
+```
+
+The API gives a retired-in-place status for hubs and links only. Satellites of a
+retired hub or link are matched by name (`retired_in_place_inferred`); a satellite
+retired on its own, or one whose name does not follow its parent's, shows as
+`C removed earlier, or B`: decide from its parent and row counts. Delta backups match by
+name only; Nuno's task-id list is what confirms them, including backups of tables
+VaultSpeed has since removed. The query lists objects; it changes nothing.
 
 Object names are uppercase as VaultSpeed creates them, including business views whose VaultSpeed business name has lowercase letters.
 
-To use a run's raw snapshot outside Snowflake, download `raw.zip` from the stage (`GET` in SnowSQL or the Snowsight stage browser), unzip it, and replay it with the command-line script: `--snapshot-dir raw` (add `--no-source-lineage` if the run did not include lineage).
+To use a run's raw snapshot outside Snowflake, download `raw.zip` from the stage (`GET` in SnowSQL or the Snowsight stage browser), unzip it, and replay it with the command-line script: `--snapshot-dir raw` (add `--no-source-lineage` if the run did not include lineage, and `--release-history` if it did include history).
 
 ## 9. Validate and operate
 
-For the first deployment, run against a known release and compare the result with a command-line export of the same release: object counts, `basis_type` counts, review records, and the selected DV/BV identities. Check that invalid credentials or an invalid release fail without adding a run. Confirm that an operator can invoke the procedure without direct Secret access, and that the snapshot zip appears in the stage.
+For the first deployment, run against a known release and compare the result with a command-line export of the same release (for example `--layers RDV,BDV --release-history`): row counts per table, `basis_type` counts, review records, and the selected DV/BV identities. The procedure and these views have not yet been run in a Snowflake account, so check them before relying on them. Check that invalid credentials or an invalid release fail without adding a run. Confirm that an operator can invoke the procedure without direct Secret access, and that the snapshot zip appears in the stage.
 
 ## Inventory scope
 

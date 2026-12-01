@@ -347,7 +347,8 @@ def _compare_exports(client: VaultSpeedClient) -> None:
 # Task 2: build a Snowflake inventory
 # ---------------------------------------------------------------------------
 
-def _inventory_args(dv: dict, dv_release: dict, bv_release: dict, database: str, lineage: bool) -> argparse.Namespace:
+def _inventory_args(dv: dict, dv_release: dict, bv_release: dict, database: str, lineage: bool,
+                    history: bool = False, layers: str | None = None) -> argparse.Namespace:
     """The attributes vaultspeed_inventory.collect()/transform() read, with IDs from the picker."""
     return argparse.Namespace(
         project=None, data_vault=None,
@@ -356,6 +357,7 @@ def _inventory_args(dv: dict, dv_release: dict, bv_release: dict, database: str,
         bv_vs_id=bv_release["bv_vs_id"], bv_release_name=None,
         database=database or None, bdv_database=None, rdv_schema=None, bdv_schema=None,
         snapshot_dir=None, no_derived_objects=False, no_source_lineage=not lineage,
+        release_history=history, layers=layers,
     )
 
 
@@ -375,11 +377,20 @@ def _build_inventory(client: VaultSpeedClient) -> None:
     lineage = _ask(questionary.confirm(
         "Include source lineage? (several hundred extra API calls, a few minutes)", default=True
     ))
+    history = _ask(questionary.confirm(
+        "Include release history (object_history.csv: retired, removed and renamed objects)? "
+        "One catalog request per release, a few minutes", default=True
+    ))
+    layers = _ask(questionary.select(
+        "Layers to write:",
+        choices=[questionary.Choice("RDV and BDV (leave out FMC)", value="RDV,BDV"),
+                 questionary.Choice("RDV, BDV and FMC", value="RDV,BDV,FMC")],
+    ))
     release_name = dv_release.get("vs_dv_name") or f"dv_vs_id_{dv_release['dv_vs_id']}"
     default_out = EXPORTS_DIR / f"inventory_{_safe_name(dv.get('dv_name', 'dv'))}_{_safe_name(str(release_name))}_{_timestamp()}"
     out = Path(_ask(questionary.text("Output folder (must not exist yet):", default=str(default_out))).strip())
 
-    args = _inventory_args(dv, dv_release, bv_release, database, lineage)
+    args = _inventory_args(dv, dv_release, bv_release, database, lineage, history, layers)
     fetched = 0
 
     with _spinner() as p:
@@ -408,6 +419,9 @@ def _build_inventory(client: VaultSpeedClient) -> None:
         table.add_row(f"  {key}", str(value))
     if summary["source_lineage"]:
         table.add_row("Objects without sources", str(summary["source_lineage"]["objects_without_sources"]))
+    if summary["release_history"]:
+        for status, count in sorted(summary["release_history"]["status"].items()):
+            table.add_row(f"  history: {status}", str(count))
     table.add_row("Definitions to review", str(summary["review_objects"]))
     console.print(Panel(table, title=f"[bold #9c72f2]Inventory · {release_name}[/bold #9c72f2]", border_style="#6424eb"))
     console.print(f"[bold #00946a]✓[/bold #00946a] [#808090]Written to:[/#808090] [#9c72f2]{summary['output']}[/#9c72f2]")

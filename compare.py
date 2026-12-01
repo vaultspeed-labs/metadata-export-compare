@@ -55,6 +55,11 @@ INVENTORY_IGNORED_COLUMNS = {
     "bv_vs_id",
     "tab_dv_vs_id",
     "tab_dv_business_view_id",
+    # Release context columns: they differ between any two releases by definition.
+    "data_vault_name",
+    "dv_release_number",
+    "bv_release_name",
+    "bv_release_number",
 }
 INVENTORY_DISPLAY_COLUMNS = [
     "schema_name",

@@ -27,12 +27,12 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 ROOT = Path(__file__).resolve().parent
 EXPECTED_FIELDS = ['database_name', 'schema_name', 'object_name', 'object_type', 'layer',
-                   'vaultspeed_type', 'dv_id', 'dv_vs_id', 'bv_vs_id', 'tab_dv_vs_id',
+                   'vaultspeed_type', 'dv_id', 'dv_vs_id', 'bv_vs_id', 'tab_dv_vs_id', 'tab_dv_id',
                    'tab_dv_business_view_id', 'underlying_database', 'underlying_schema',
-                   'underlying_object', 'expected_basis', 'basis_type', 'source_count', 'incr_source_objects',
+                   'underlying_object', 'bdv_view_names', 'expected_basis', 'basis_type', 'source_count', 'incr_source_objects',
                    'init_source_objects', 'stg_objects', 'source_resolution']
 OBJECT_SOURCE_FIELDS = ['database_name', 'schema_name', 'object_name', 'object_type', 'layer',
-                        'source_name', 'src_vs_id', 'source_dv_object', 'tab_src_dv_vs_id',
+                        'tab_dv_vs_id', 'tab_dv_business_view_id', 'source_name', 'src_vs_id', 'source_dv_object', 'tab_src_dv_vs_id',
                         'modeled_source_object', 'physical_source_table', 'incr_source_object',
                         'init_source_object', 'stg_object', 'resolution']
 # Some VaultSpeed hosts sit behind Cloudflare, which rejects urllib's default
@@ -54,17 +54,28 @@ FMC_TABLES = [  # (object type code in /metadata/object-types, naming parameter,
     ('FMCOH', 'FMC_OBJECT_LOADING_HIST_TABLE_NAME', ''),
 ]
 VERIFIED_CONFIG = {'USE_FMC': 'Y', 'FMC_TYPE': 'Airflow', 'STORE_TEMP_IN_STAGING': 'Y'}
-MEMBER_FIELDS = ['dv_vs_id', 'hub_group_id', 'group_tab_dv_id', 'group_hub_name',
+MEMBER_FIELDS = ['dv_vs_id', 'tab_dv_vs_id', 'hub_group_id', 'group_tab_dv_id', 'group_hub_name',
                  'group_tab_dv_vs_id', 'source_name', 'src_id', 'src_vs_id',
                  'original_hub_name', 'tab_dv_id_orig', 'tab_src_dv_id_orig',
                  'hub_tab_elements_id', 'status', 'source_hub_version_id',
                  'modeled_source_object', 'resolution']
 REVIEW_FIELDS = ['category', 'object_name', 'object_id', 'detail']
 HISTORY_FIELDS = ['schema_name', 'object_name', 'object_type', 'layer', 'vaultspeed_type', 'history_status',
+                  'tab_dv_id', 'related_object',
                   'selected_release', 'first_release', 'last_release', 'release_count',
                   'last_dv_vs_id', 'last_object_id']
 DEPENDENCY_FIELDS = ['parent_database', 'parent_schema', 'parent_object',
-                     'dependent_database', 'dependent_schema', 'dependent_object', 'relationship']
+                     'dependent_database', 'dependent_schema', 'dependent_object', 'relationship',
+                     'parent_tab_dv_vs_id', 'parent_tab_dv_business_view_id',
+                     'dependent_tab_dv_vs_id', 'dependent_tab_dv_business_view_id']
+# Leading columns of every CSV, so files from several Data Vaults and releases can be stacked.
+CONTEXT_FIELDS = ['data_vault_name', 'dv_id', 'dv_release_number', 'dv_vs_id',
+                  'bv_release_name', 'bv_release_number', 'bv_vs_id']
+LAYERS = ('RDV', 'BDV', 'FMC')
+# Status codes VaultSpeed returns on overview rows, hub-group members and hubs/links: E existing,
+# N new in this release (seen in a production release that introduced a source), D deleted from
+# the source but kept in the model (retired in place). The overview leaves it null for existing objects.
+CURRENT_STATUSES = (None, 'E', 'N')
 
 
 class InventoryError(Exception):
@@ -311,6 +322,10 @@ def collect(api, args):
         vault = select_record(vaults, 'dv_name', args.data_vault, 'Data Vault in selected project')
         args.dv_id = vault['dv_id']
     releases = api.get(f'/data-vault/{args.dv_id}/releases')
+    if args.dv_vs_id is None and str(getattr(args, 'release_number', '')).lower() == 'latest':
+        if not releases:
+            raise InventoryError('Selected Data Vault has no releases.')
+        args.release_number = max(releases, key=release_sort_key)['vs_dv_number']
     if args.dv_vs_id is not None:
         field, value = 'dv_vs_id', args.dv_vs_id
     elif getattr(args, 'release_name', None) is not None:
@@ -348,9 +363,48 @@ def collect(api, args):
         'views': api.get(f'/business-vault/{bid}/business-views'),
         'adjacency': api.get(f'/business-vault/{bid}/adjacent-hubs'),
         'groups': api.get(f'/data-vault/{vid}/hub-groups'),
+        'object_ids': object_ids(api, vid, optional=isinstance(api, SnapshotAPI)),
         'sources': api.get('/sources'),
         'source_releases': api.get(f'/data-vault/{vid}/sources'),
     }
+
+
+ID_ENDPOINTS = {'hubs': 'HUB', 'naming/lnks': 'LNK', 'naming/lnds': 'LND', 'naming/nhls': 'NHL'}  # -> type code
+
+
+def object_ids(api, vid, optional=False):
+    """{table name: {'tab_dv_id', 'status'}} for the hubs and links of one DV release.
+
+    tab_dv_id is VaultSpeed's id for an object across releases; it survives renames. Only hubs
+    (/hubs, plus grouped hubs from /hub-groups) and links (/naming/*) expose it. Status E is a
+    current object, D one that lost its source but stays in the model ("retired in place").
+    With `optional`, a snapshot without these endpoints yields None instead of failing.
+    """
+    paths = [f'/data-vault/{vid}/{e}' for e in ID_ENDPOINTS] + [f'/data-vault/{vid}/hub-groups']
+    try:
+        fetched = {p: api.get(p, paginated=p.endswith('/hub-groups')) for p in paths}
+    except InventoryError:
+        if optional:
+            return None
+        raise
+    ids = {}
+    def put(name, tab_dv_id, status, code):
+        if not name or tab_dv_id is None:
+            return
+        if name in ids and ids[name]['tab_dv_id'] != tab_dv_id:
+            raise InventoryError(f'Release {vid}: {name} has two object ids.')
+        ids[name] = {'tab_dv_id': tab_dv_id, 'status': status or ids.get(name, {}).get('status', ''), 'type': code}
+    for endpoint, path in zip(ID_ENDPOINTS, paths):
+        records = fetched[path]
+        if not isinstance(records, list):
+            raise InventoryError(f'GET {path}: expected a list of records.')
+        for r in records:
+            name_field = 'hub_table_name' if path.endswith('/hubs') else next(
+                (k for k in r if k.endswith('_table_name')), None)
+            put(r.get(name_field), r.get('tab_dv_id'), r.get('status'), ID_ENDPOINTS[endpoint])
+    for group in fetched[paths[-1]]:
+        put(group.get('hub_table_name'), group.get('tab_dv_id'), 'E', 'HUB')
+    return ids
 
 
 def transform(api, data, args):
@@ -396,6 +450,7 @@ def transform(api, data, args):
         row.update(database_name=db, schema_name=sch, object_name=name, object_type=kind,
                    layer=layer, vaultspeed_type=vs_type or (view['tab_type_desc'] if view else obj['object_type']),
                    dv_id=args.dv_id, dv_vs_id=vid, bv_vs_id=bid, tab_dv_vs_id=obj['tab_dv_vs_id'] if obj else '',
+                   tab_dv_id=ids.get(obj['table_name'], {}).get('tab_dv_id', '') if obj else '',
                    tab_dv_business_view_id=view['tab_dv_business_view_id'] if view else '',
                    underlying_database=underlying[0] if underlying else '',
                    underlying_schema=underlying[1] if underlying else '',
@@ -406,6 +461,14 @@ def transform(api, data, args):
             raise InventoryError(f'Conflicting physical definitions for {sch}.{name}.')
         expected[key] = row
         return key
+
+    ids = data.get('object_ids') or {}
+    for name, entry in sorted(ids.items()):
+        if entry['status'] == 'D' and name not in catalog:
+            review.append({'category': 'retired_in_place', 'object_name': name, 'object_id': entry['tab_dv_id'],
+                           'detail': 'Hub or link with status D: it lost its source but stays in the model, '
+                                     'so the release generates nothing for it. Its satellites are not listed '
+                                     'here; see object_history.csv.'})
 
     overview_names, overview_variants, blocked_names = set(), [], set()
     physical_location = {}
@@ -421,7 +484,7 @@ def transform(api, data, args):
             continue
         if obj['object_type'] != current['object_type']:
             raise InventoryError(f'Overview/catalog type mismatch for {name}.')
-        if current.get('status') not in (None, 'E'):
+        if current.get('status') not in CURRENT_STATUSES:
             blocked_names.add(name)
             review.append({'category': 'overview_status', 'object_name': name,
                            'object_id': current.get('tab_src_dv_vs_id'), 'detail': str(current.get('status'))})
@@ -436,7 +499,10 @@ def transform(api, data, args):
     cross_source_names, rdv_names = set(), set()
     for name, obj in catalog.items():
         if name in blocked_names and any(v['generate'] for v in views_by_target[name]):
-            raise InventoryError(f'Conflicting overview status and generated view for {name}.')
+            review.append({'category': 'blocked_object_with_generated_view', 'object_name': name,
+                           'object_id': obj['tab_dv_vs_id'],
+                           'detail': 'DV overview status is not current (E/N) but a business view on it has generate=true; '
+                                     'neither the table nor the view is listed as expected.'})
         if name in blocked_names:
             continue
         meta = physical_layer(obj)
@@ -449,14 +515,22 @@ def transform(api, data, args):
             cross_source_names.add(name)
             physical_location[name] = add(obj, 'BDV', 'BASE TABLE', 'business_vault_cross_source_definition')
         else:
-            review.append({'category': 'catalog_only_definition', 'object_name': name,
+            review.append({'category': 'release_object_not_generated', 'object_name': name,
                            'object_id': obj['tab_dv_vs_id'],
-                           'detail': 'Absent from current DV overview; not established as an expected physical object.'})
+                           'detail': 'In the release object catalog but absent from the DV overview and not the '
+                                     'target of a business view, so this release does not generate it (typically '
+                                     'retired in place). Other retired objects are missing from the catalog '
+                                     'entirely; see object_history.csv.'})
     for view in data['views']:
         name = view['table_name']
         if not view['generate']:
             review.append({'category': 'disabled_business_view', 'object_name': view['business_name'],
                            'object_id': view['tab_dv_business_view_id'], 'detail': 'generate=false; base object handled separately.'})
+            continue
+        if name in blocked_names:
+            review.append({'category': 'business_view_on_blocked_object', 'object_name': view['business_name'],
+                           'object_id': view['tab_dv_business_view_id'],
+                           'detail': f'generate=true, but its target {name} has a non-current DV overview status.'})
             continue
         if name not in physical_location:
             raise InventoryError(f'Generated view {view["business_name"]} has no classified physical target: {name}.')
@@ -500,22 +574,35 @@ def transform(api, data, args):
             hubs = api.get(f'/source/release/{sv}/hubs/2')
             matches = [h for h in hubs if h['tab_src_dv_id'] == member['tab_src_dv_id_orig']]
             match = matches[0] if len(matches) == 1 else {}
-            if member['status'] == 'E' and (len(matches) != 1 or match.get('table_name') != member['hub_table_name_orig'] or match.get('src_vs_id') != sv or name not in rdv_names):
-                raise InventoryError(f'Cannot resolve E hub member {member["src_name"]}.{member["hub_table_name_orig"]} by ID.')
-            if member['status'] not in ('E', 'D'):
-                raise InventoryError('Unknown hub membership status; cannot interpret grouping safely.')
+            if member['status'] in ('E', 'N') and (len(matches) != 1 or match.get('table_name') != member['hub_table_name_orig'] or match.get('src_vs_id') != sv or name not in rdv_names):
+                raise InventoryError(f'Cannot resolve current ({member["status"]}) hub member {member["src_name"]}.{member["hub_table_name_orig"]} by ID.')
+            if member['status'] not in ('E', 'N', 'D'):
+                raise InventoryError(f'Unknown hub membership status {member["status"]!r} in group {name}; '
+                                     'cannot interpret grouping safely.')
             members.append(dict(dv_vs_id=vid, hub_group_id=group['hub_group_id'],
                 group_tab_dv_id=group['tab_dv_id'], group_hub_name=name,
-                group_tab_dv_vs_id=obj['tab_dv_vs_id'], source_name=member['src_name'],
+                tab_dv_vs_id=obj['tab_dv_vs_id'], group_tab_dv_vs_id=obj['tab_dv_vs_id'], source_name=member['src_name'],
                 src_id=sr['src_id'], src_vs_id=sv, original_hub_name=member['hub_table_name_orig'],
                 tab_dv_id_orig=member['tab_dv_id_orig'], tab_src_dv_id_orig=member['tab_src_dv_id_orig'],
                 hub_tab_elements_id=member['hub_tab_elements_id'], status=member['status'],
                 source_hub_version_id=match.get('tab_src_dv_vs_id', ''),
                 modeled_source_object=match.get('src_table_name', ''),
                 resolution='exact_id_match' if match else 'no_current_source_hub_match'))
+    # Overlying views: each base table lists the generated BDV views on it (blank = none).
+    views_on = defaultdict(list)
+    for row in expected.values():
+        if row['object_type'] == 'VIEW':
+            views_on[(row['underlying_database'], row['underlying_schema'], row['underlying_object'])].append(row['object_name'])
+    for key, row in expected.items():
+        if row['object_type'] == 'BASE TABLE':
+            row['bdv_view_names'] = '; '.join(sorted(views_on.get(key, [])))
+    def ids(key):
+        row = expected[key]
+        return [row['tab_dv_vs_id'], row['tab_dv_business_view_id']]
+    dependency_rows = [dict(zip(DEPENDENCY_FIELDS, [*row, *ids(row[0:3]), *ids(row[3:6])]))
+                       for row in sorted(dependencies)]
     return {'objects': sorted(expected.values(), key=lambda r: (r['database_name'], r['schema_name'], r['object_name'])),
-            'members': members, 'review': review,
-            'dependencies': [dict(zip(DEPENDENCY_FIELDS, row)) for row in sorted(dependencies)],
+            'members': members, 'review': review, 'dependencies': dependency_rows,
             'overview_variants': overview_variants,
             'schemas': dict({'RDV': rdv_schema, 'BDV': bdv_schema}, **derived['schemas']),
             'counts': dict({'rdv_tables': len(rdv_names), 'bdv_cross_source_tables': len(cross_source_names),
@@ -673,7 +760,7 @@ def source_lineage(api, data, result):
         resolved[sid], rule[sid] = name, how
     # 1. Explicit IDs: hub-group membership, then the overview's source-definition ID.
     members = {(m['source_name'], m['tab_src_dv_id_orig']): m['group_hub_name']
-               for m in result['members'] if m['status'] == 'E'}
+               for m in result['members'] if m['status'] in ('E', 'N')}
     for sid, d in defs.items():
         key = (d['source_name'], d['tab_src_dv_id'])
         if d['tab_code'] == 'HUB' and key in members:
@@ -698,8 +785,10 @@ def source_lineage(api, data, result):
                 assign(sid, found[0], 'overview_id_name_tokens')
     # 3. Grouped link members: same link type and the same set of resolved DV hubs.
     link_ids = [sid for sid, d in defs.items() if d['tab_code'] in LINK_CODES]
-    pending_sats = [sid for sid, d in defs.items() if d['tab_code'] in SAT_CODES and sid not in resolved]
-    rels = api.get_many([f'/source/sdvv/relationships/{sid}' for sid in link_ids + pending_sats])
+    sat_ids = [sid for sid, d in defs.items() if d['tab_code'] in SAT_CODES]
+    pending_sats = [sid for sid in sat_ids if sid not in resolved]
+    # Relationships of every satellite: unresolved ones need them for rule 4, all of them for satellite_of.
+    rels = api.get_many([f'/source/sdvv/relationships/{sid}' for sid in link_ids + sat_ids])
     def parents(sid):
         return {r['r_tab_src_dv_vs_id'] for r in rels[f'/source/sdvv/relationships/{sid}']
                 if r.get('constraint_type') == 'R' and r.get('r_tab_src_dv_vs_id') is not None}
@@ -788,6 +877,43 @@ def source_lineage(api, data, result):
             if len(found) == 1:
                 feeds[name] = [dict(r, resolution='inferred_cross_source_parent_link') for r in feeds[found[0]]]
 
+    # Satellite parents: the DV objects the satellite's source-level definitions reference.
+    sat_parents = defaultdict(set)
+    for sid in sat_ids:
+        if sid in resolved:
+            sat_parents[resolved[sid]] |= {resolved[p] for p in parents(sid) if p in resolved}
+    for name in catalog:
+        if code(name) == 'LAS' and las_prefix is not None:
+            rest = strip_prefix(name, las_prefix)
+            found = [link for link, body in link_bodies.items()
+                     if rest is not None and body is not None and rest.startswith(body + '_')]
+            if len(found) == 1:
+                sat_parents[name].add(found[0])
+    tables = {r['object_name']: r for r in result['objects']
+              if r['object_type'] == 'BASE TABLE' and r['basis_type'] == 'api_metadata'}
+    satellite_rows = []
+    for sat, found in sorted(sat_parents.items()):
+        if sat not in tables or not found:
+            continue
+        if len(found) != 1:
+            review.append({'category': 'satellite_parent_ambiguous', 'object_name': sat,
+                           'object_id': tables[sat]['tab_dv_vs_id'],
+                           'detail': 'Source definitions point at several parents: ' + ', '.join(sorted(found))})
+            continue
+        parent = tables.get(next(iter(found)))
+        if parent is None:
+            continue
+        child = tables[sat]
+        satellite_rows.append(dict(zip(DEPENDENCY_FIELDS, [
+            parent['database_name'], parent['schema_name'], parent['object_name'],
+            child['database_name'], child['schema_name'], child['object_name'], 'satellite_of',
+            parent['tab_dv_vs_id'], parent['tab_dv_business_view_id'],
+            child['tab_dv_vs_id'], child['tab_dv_business_view_id']])))
+    result['dependencies'].extend(satellite_rows)
+    sat_types = {m['tab_type_desc'] for m in meta_by_id.values() if m.get('tab_type') in SAT_CODES | {'LAS'}}
+    sats_without_parent = sorted(n for n, r in tables.items() if r['vaultspeed_type'] in sat_types
+                                 and n not in {row['dependent_object'] for row in satellite_rows})
+
     object_rows, objects_without = [], 0
     for row in result['objects']:
         if row['basis_type'] != 'api_metadata':
@@ -808,10 +934,12 @@ def source_lineage(api, data, result):
                 review.append({'category': 'no_source_lineage', 'object_name': row['object_name'],
                                'object_id': row['tab_dv_vs_id'], 'detail': 'No source definition resolved to this object.'})
         for r in sources:
-            object_rows.append(dict({k: row[k] for k in ('database_name', 'schema_name', 'object_name', 'object_type', 'layer')}, **r))
+            object_rows.append(dict({k: row[k] for k in ('database_name', 'schema_name', 'object_name', 'object_type', 'layer',
+                                                         'tab_dv_vs_id', 'tab_dv_business_view_id')}, **r))
     result['review'].extend(review)
     return {'rows': object_rows, 'counts': {
         'source_definitions': len(defs), 'resolved_definitions': len(resolved),
+        'satellite_of': len(satellite_rows), 'satellites_without_parent': len(sats_without_parent),
         'resolution_rules': dict(Counter(rule.values())), 'objects_without_sources': objects_without}}
 
 
@@ -871,23 +999,85 @@ def release_history(api, data, result):
                      bv['dv_vs_id'], view.get('tab_dv_business_view_id'))
 
     expected = {(r['schema_name'], r['object_name'], r['object_type']): r for r in result['objects']}
+
+    # Stable ids (hubs and links only): the selected release's, plus the release where each absent
+    # hub or link was last seen, so an old name can be matched to the current name with its id.
+    id_types = {m['tab_type_desc'] for m in data['object_types']
+                if m.get('tab_type') in ('HUB', *LINK_CODES) and m.get('tab_type_desc')}
+    current_ids = data.get('object_ids')
+    last_ids = {}
+    if current_ids is not None:
+        wanted = {e['last'][1] for k, e in seen.items() if k not in expected and k[2] == 'BASE TABLE'
+                  and e['vs_type'] in id_types and e['last'][0] < selected_pos}
+        for vid in sorted(wanted):
+            last_ids[vid] = object_ids(api, vid)
+        last_ids[selected['dv_vs_id']] = current_ids
+    current_by_id = defaultdict(set)
+    for r in result['objects']:
+        if r['object_type'] == 'BASE TABLE' and r.get('tab_dv_id', '') != '':
+            current_by_id[r['tab_dv_id']].add(r['object_name'])
+    retired = {name for name, e in (current_ids or {}).items() if e['status'] == 'D'}
+    rdv, desc = schemas['RDV'], {m['tab_type']: m.get('tab_type_desc') or '' for m in data['object_types'] if m.get('tab_type')}
+    for name in retired:  # retired objects can be missing from every catalog the history has read
+        seen.setdefault((rdv, name, 'BASE TABLE'), {'layer': 'RDV', 'vs_type': desc.get(current_ids[name]['type'], ''),
+                                                    'positions': set(), 'last': None})
+
+    # Source hubs merged into a hub group keep their old physical table under the original name.
+    merged = defaultdict(set)
+    for m in result.get('members', []):
+        merged[m['original_hub_name']].add(m['group_hub_name'])
+    # Satellites have no status in the API. A satellite named after a retired hub or link
+    # (satellite prefix + the parent's name without its prefix) is inferred to be retired with it,
+    # unless a current object of the same parent type matches the satellite name more closely.
+    sat_type_of = {'HUB': 'SAT', 'LNK': 'LKS', 'LND': 'LDS'}
+    affixes = table_affixes(data['project_parameters']) if data.get('project_parameters') else {}
+    def sat_heads(names_with_types):
+        heads = []
+        for name, code in names_with_types:
+            parent_prefix = affixes.get(code, (None,))[0]
+            sat_prefix = affixes.get(sat_type_of.get(code), (None,))[0]
+            body = strip_prefix(name, parent_prefix) if parent_prefix is not None else None
+            if body is not None and sat_prefix is not None:
+                heads.append(((f'{sat_prefix}_' if sat_prefix else '') + body + '_', name))
+        return heads
+    retired_heads = sat_heads((n, current_ids[n]['type']) for n in retired)
+    current_heads = sat_heads((n, e['type']) for n, e in (current_ids or {}).items() if e['status'] in CURRENT_STATUSES)
+    def retired_parent(name):
+        match = max(((len(h), parent) for h, parent in retired_heads if name.startswith(h)), default=None)
+        rival = max((len(h) for h, _ in current_heads if name.startswith(h)), default=0)
+        return match[1] if match and match[0] > rival else None
+
     rows = []
     for key in sorted(set(seen) | set(expected)):
         entry, row = seen.get(key), expected.get(key)
         positions = sorted(entry['positions']) if entry else []
+        last = entry['last'] if entry else None
+        tab_dv_id, related_object = row.get('tab_dv_id', '') if row else '', ''
+        if row is None and last and key[2] == 'BASE TABLE':
+            tab_dv_id = last_ids.get(last[1], {}).get(key[1], {}).get('tab_dv_id', '')
+        if row is None and key[0] == rdv and key[1] in retired:
+            tab_dv_id = current_ids[key[1]]['tab_dv_id']
         if row is not None:
             status = 'expected'
+        elif key[0] == rdv and key[1] in retired:
+            status = 'retired_in_place'
+        elif tab_dv_id != '' and current_by_id.get(tab_dv_id):
+            status, related_object = 'renamed', '; '.join(sorted(current_by_id[tab_dv_id]))
+        elif key[0] == rdv and key[1] in merged and key[2] == 'BASE TABLE':
+            status, related_object = 'merged_into_group', '; '.join(sorted(merged[key[1]]))
+        elif key[0] == rdv and key[2] == 'BASE TABLE' and retired_parent(key[1]):
+            status, related_object = 'retired_in_place_inferred', retired_parent(key[1])
         elif selected_pos in positions:
             status = 'in_release_not_expected'
         elif positions and positions[0] < selected_pos:
             status = 'absent_seen_in_earlier_release'
         else:
             status = 'absent_seen_in_later_release_only'
-        last = entry['last'] if entry else None
         rows.append({'schema_name': key[0], 'object_name': key[1], 'object_type': key[2],
                      'layer': row['layer'] if row else entry['layer'],
                      'vaultspeed_type': row['vaultspeed_type'] if row else entry['vs_type'],
-                     'history_status': status, 'selected_release': number[selected['dv_vs_id']],
+                     'history_status': status, 'tab_dv_id': tab_dv_id, 'related_object': related_object,
+                     'selected_release': number[selected['dv_vs_id']],
                      'first_release': number[releases[positions[0]]['dv_vs_id']] if positions else '',
                      'last_release': number[last[1]] if last else '',
                      'release_count': len(positions), 'last_dv_vs_id': last[1] if last else '',
@@ -896,11 +1086,164 @@ def release_history(api, data, result):
                                      'objects': len(rows), 'status': dict(Counter(r['history_status'] for r in rows))}}
 
 
+FIELD_FIELDS = ['endpoint', 'field', 'json_types', 'records', 'non_null', 'sample_value', 'exported_as']
+# API field -> CSV column(s) it feeds, keyed by endpoint pattern ('*' = any endpoint).
+EXPORTED_AS = {
+    ('*', 'dv_id'): 'every CSV: dv_id', ('*', 'dv_vs_id'): 'every CSV: dv_vs_id', ('*', 'bv_vs_id'): 'every CSV: bv_vs_id',
+    ('/data-vault/{id}/releases', 'dv_name'): 'every CSV: data_vault_name',
+    ('/data-vault/{id}/releases', 'vs_dv_number'): 'every CSV: dv_release_number; object_history: *_release',
+    ('/data-vaults/{id}/business-vaults/releases', 'bv_vs_name'): 'every CSV: bv_release_name',
+    ('/data-vaults/{id}/business-vaults/releases', 'bv_vs_number'): 'every CSV: bv_release_number',
+    ('/data-vaults/release/{id}/objects', 'table_name'): 'expected_objects.object_name (tables); object_history.object_name',
+    ('/data-vaults/release/{id}/objects', 'tab_dv_vs_id'): 'expected_objects/object_sources/object_relationships: tab_dv_vs_id',
+    ('/data-vaults/release/{id}/objects', 'object_type'): 'expected_objects.vaultspeed_type',
+    ('/data-vault/{id}/hubs', 'tab_dv_id'): 'expected_objects.tab_dv_id; object_history.tab_dv_id',
+    ('/data-vault/{id}/hubs', 'status'): 'review_objects retired_in_place; object_history.history_status',
+    ('/data-vault/{id}/naming/lnks', 'tab_dv_id'): 'expected_objects.tab_dv_id; object_history.tab_dv_id',
+    ('/data-vault/{id}/naming/lnds', 'tab_dv_id'): 'expected_objects.tab_dv_id; object_history.tab_dv_id',
+    ('/data-vault/{id}/naming/nhls', 'tab_dv_id'): 'expected_objects.tab_dv_id; object_history.tab_dv_id',
+    ('/data-vault/{id}/overview/objects', 'status'): 'review_objects overview_status',
+    ('/data-vault/{id}/overview/objects', 'tab_src_dv_vs_id'): 'source_overview_names.tab_src_dv_vs_id',
+    ('/business-vault/{id}/business-views', 'business_name'): 'expected_objects.object_name (views, uppercased)',
+    ('/business-vault/{id}/business-views', 'tab_dv_business_view_id'): 'expected_objects.tab_dv_business_view_id',
+    ('/business-vault/{id}/business-views', 'tab_type_desc'): 'expected_objects.vaultspeed_type (views)',
+    ('/business-vault/{id}/business-views', 'generate'): 'expected_objects (views with generate=true only)',
+    ('/data-vault/{id}/hub-groups', 'hub_group_id'): 'hub_group_members.hub_group_id',
+    ('/data-vault/{id}/hub-groups', 'tab_dv_id'): 'hub_group_members.group_tab_dv_id; expected_objects.tab_dv_id',
+    ('/data-vault/{id}/hub-groups', 'hubs[].status'): 'hub_group_members.status',
+    ('/data-vault/{id}/hub-groups', 'hubs[].hub_table_name_orig'): 'hub_group_members.original_hub_name',
+    ('/data-vault/{id}/hub-groups', 'hubs[].tab_dv_id_orig'): 'hub_group_members.tab_dv_id_orig',
+    ('/data-vault/{id}/hub-groups', 'hubs[].tab_src_dv_id_orig'): 'hub_group_members.tab_src_dv_id_orig',
+    ('/data-vault/{id}/hub-groups', 'hubs[].hub_tab_elements_id'): 'hub_group_members.hub_tab_elements_id',
+    ('/data-vault/{id}/sources', 'src_vs_id'): 'object_sources.src_vs_id; hub_group_members.src_vs_id',
+    ('/sources', 'src_name'): 'object_sources.source_name; hub_group_members.source_name',
+    ('/source/release/{id}/hubs/{id}', 'tab_src_dv_vs_id'): 'object_sources.tab_src_dv_vs_id',
+    ('/source/release/{id}/hubs/{id}', 'table_name'): 'object_sources.source_dv_object',
+    ('/source/release/{id}/hubs/{id}', 'src_table_name'): 'object_sources.modeled_source_object',
+    ('/source/release/{id}/objects', 'table_name_src'): 'object_sources.physical_source_table',
+    ('/source/sdvv/relationships/{id}', 'r_tab_src_dv_vs_id'): 'object_relationships satellite_of; lineage rules',
+    ('/business-vault/{id}/adjacent-hubs', 'droplist[].adjacent_link_tab_dv_vs_id'): 'object_relationships link_references_hub',
+    ('/parameters/{id}/data-vault', 'parameter_value'): 'schema_name (SCHEMA_FL, SCHEMA_BV)',
+    ('/parameters/{id}/project', 'parameter_value'): 'derived object names; table prefixes for lineage',
+    ('/parameters/{id}/source', 'parameter_value'): 'object_sources incr/init/stg schemas',
+}
+
+
+def field_dictionary(api):
+    """One row per (endpoint pattern, field) for every endpoint this run read.
+
+    Lists all fields the API returned, not only exported ones; nested lists are flattened one
+    level as parent[].child. Numeric path segments are generalised to {id}.
+    """
+    paths = api.used if isinstance(api, SnapshotAPI) else api.records
+    stats = {}
+    for path in sorted(paths):
+        pattern = re.sub(r'/\d+(?=/|$)', '/{id}', path)
+        data = api.get(path, paginated=False)
+        records = data if isinstance(data, list) else [data]
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            items = list(record.items())
+            for key, value in record.items():
+                if isinstance(value, list) and value and all(isinstance(v, dict) for v in value):
+                    items += [(f'{key}[].{k}', v) for child in value for k, v in child.items()]
+            for key, value in items:
+                entry = stats.setdefault((pattern, key), {'types': set(), 'records': 0, 'non_null': 0, 'sample': ''})
+                entry['types'].add(type(value).__name__ if value is not None else 'null')
+                entry['records'] += 1
+                if value is not None and value != '':
+                    entry['non_null'] += 1
+                    if not entry['sample'] and not isinstance(value, (list, dict)):
+                        entry['sample'] = str(value)[:60]
+    return [{'endpoint': pattern, 'field': key, 'json_types': '|'.join(sorted(e['types'])),
+             'records': e['records'], 'non_null': e['non_null'], 'sample_value': e['sample'],
+             'exported_as': EXPORTED_AS.get((pattern, key)) or EXPORTED_AS.get(('*', key), '')}
+            for (pattern, key), e in sorted(stats.items())]
+
+
+def release_context(data):
+    """The CONTEXT_FIELDS values of one run: which Data Vault, DV release and BV release it describes."""
+    release, bv = data['release'], data['bv_release']
+    # DV release records carry dv_name; the selected Data Vault record is a fallback for older snapshots.
+    vault_name = release.get('dv_name') or (data.get('data_vault') or {}).get('dv_name') or ''
+    return {'data_vault_name': vault_name, 'dv_id': release['dv_id'],
+            'dv_release_number': release.get('vs_dv_number', ''), 'dv_vs_id': release['dv_vs_id'],
+            'bv_release_name': bv.get('bv_vs_name', ''), 'bv_release_number': bv.get('bv_vs_number', ''),
+            'bv_vs_id': bv['bv_vs_id']}
+
+
+def with_context(name, rows, fields, context):
+    """(fields, rows) with the context fields leading every row; a row's own value must agree."""
+    fields = list(context) + [f for f in fields if f not in context]
+    merged = []
+    for row in rows:
+        for key in context.keys() & row.keys():
+            if str(row[key]) != str(context[key]):
+                raise InventoryError(f'{name}: {key}={row[key]!r} disagrees with the run ({context[key]!r}).')
+        merged.append({f: dict(row, **context).get(f, '') for f in fields})
+    return fields, merged
+
+
 def csv_file(path, rows, fields):
     with path.open('w', encoding='utf-8', newline='') as handle:
         writer = csv.DictWriter(handle, fieldnames=fields)
         writer.writeheader()
         writer.writerows(rows)
+
+
+def parse_layers(text):
+    """--layers value -> tuple of layer names; None or '' keeps every layer."""
+    if not text:
+        return LAYERS
+    layers = tuple(dict.fromkeys(part.strip().upper() for part in text.split(',') if part.strip()))
+    unknown = [layer for layer in layers if layer not in LAYERS]
+    if unknown or not layers:
+        raise InventoryError(f'--layers: unknown layer(s) {", ".join(unknown) or "(none)"}; choose from {", ".join(LAYERS)}.')
+    return layers
+
+
+def filter_layers(result, lineage, history, layers):
+    """Rows of the CSVs restricted to `layers`; counts in the manifest still describe the full release."""
+    objects = [r for r in result['objects'] if r['layer'] in layers]
+    kept = {(r['database_name'], r['schema_name'], r['object_name']) for r in objects}
+    dependencies = [r for r in result['dependencies']
+                    if (r['parent_database'], r['parent_schema'], r['parent_object']) in kept
+                    and (r['dependent_database'], r['dependent_schema'], r['dependent_object']) in kept]
+    return {'objects': objects, 'dependencies': dependencies,
+            'members': result['members'] if 'RDV' in layers else [],
+            'sources': [r for r in lineage['rows'] if r['layer'] in layers] if lineage else None,
+            'history': [r for r in history['rows'] if r['layer'] in layers] if history else None}
+
+
+def build_tables(api, args):
+    """Collect and map one release; returns every output table, ready to write or store.
+
+    `tables` maps each output name (the CSV file name without .csv) to (fields, rows).
+    Used by run_inventory() and by the Snowflake procedure, so both produce the same tables.
+    """
+    data = collect(api, args)
+    result = transform(api, data, args)
+    lineage = None if getattr(args, 'no_source_lineage', False) else source_lineage(api, data, result)
+    history = release_history(api, data, result) if getattr(args, 'release_history', False) else None
+    layers = parse_layers(getattr(args, 'layers', None))
+    rows = filter_layers(result, lineage, history, layers)
+    context = release_context(data)
+    variant_fields = ['dv_vs_id', 'tab_src_dv_vs_id', 'table_name', 'object_type']
+    plain = {'expected_objects': (rows['objects'], EXPECTED_FIELDS),
+             'hub_group_members': (rows['members'], MEMBER_FIELDS),
+             'review_objects': (result['review'], REVIEW_FIELDS),
+             'object_relationships': (rows['dependencies'], DEPENDENCY_FIELDS),
+             'source_overview_names': ([{k: r[k] for k in variant_fields} for r in result['overview_variants']],
+                                       variant_fields)}
+    if lineage:
+        plain['object_sources'] = (rows['sources'], OBJECT_SOURCE_FIELDS)
+    if history:
+        plain['object_history'] = (rows['history'], HISTORY_FIELDS)
+    tables = {name: with_context(name, r, f, context) for name, (r, f) in plain.items()}
+    tables['field_dictionary'] = (FIELD_FIELDS, field_dictionary(api))
+    return {'data': data, 'result': result, 'lineage': lineage, 'history': history, 'layers': layers,
+            'context': context, 'rows': rows, 'tables': tables}
 
 
 def run_inventory(args, out, make_api):
@@ -920,21 +1263,11 @@ def run_inventory(args, out, make_api):
         stage = Path(staging)
         api = make_api(stage / 'raw')
         started = utc_now()
-        data = collect(api, args)
-        result = transform(api, data, args)
-        lineage = None if getattr(args, 'no_source_lineage', False) else source_lineage(api, data, result)
-        if lineage:
-            csv_file(stage / 'object_sources.csv', lineage['rows'], OBJECT_SOURCE_FIELDS)
-        history = release_history(api, data, result) if getattr(args, 'release_history', False) else None
-        if history:
-            csv_file(stage / 'object_history.csv', history['rows'], HISTORY_FIELDS)
-        csv_file(stage / 'expected_objects.csv', result['objects'], EXPECTED_FIELDS)
-        csv_file(stage / 'hub_group_members.csv', result['members'], MEMBER_FIELDS)
-        csv_file(stage / 'review_objects.csv', result['review'], REVIEW_FIELDS)
-        csv_file(stage / 'object_relationships.csv', result['dependencies'], DEPENDENCY_FIELDS)
-        variant_fields = ['dv_vs_id', 'tab_src_dv_vs_id', 'table_name', 'object_type']
-        csv_file(stage / 'source_overview_names.csv',
-                 [{k: r[k] for k in variant_fields} for r in result['overview_variants']], variant_fields)
+        built = build_tables(api, args)
+        data, result, lineage, history = built['data'], built['result'], built['lineage'], built['history']
+        layers, rows, context = built['layers'], built['rows'], built['context']
+        for name, (fields, table_rows) in built['tables'].items():
+            csv_file(stage / f'{name}.csv', table_rows, fields)
         files = {p.name: digest(p.read_bytes()) for p in stage.iterdir() if p.is_file()}
         manifest = {'started_at': started, 'finished_at': utc_now(), 'api_base_url': api.base,
             'mode': 'offline_snapshot' if snapshot_dir else 'live_get_only',
@@ -942,7 +1275,8 @@ def run_inventory(args, out, make_api):
             'project': data['project'], 'data_vault': data['data_vault'],
             'release': data['release'], 'bv_release': data['bv_release'],
             'database': args.database, 'bdv_database': args.bdv_database or args.database,
-            'schemas': result['schemas'], 'counts': result['counts'],
+            'schemas': result['schemas'], 'counts': result['counts'], 'context': context,
+            'layers_written': list(layers), 'expected_objects_written': len(rows['objects']),
             'source_lineage': lineage['counts'] if lineage else None,
             'release_history': history['counts'] if history else None,
             'expected_objects': len(result['objects']), 'review_objects': len(result['review']),
@@ -953,7 +1287,7 @@ def run_inventory(args, out, make_api):
             'derived_objects_verified_config': VERIFIED_CONFIG,
             'excluded_scope': ['STG/EXT/INI/MTD', 'temp tables in staging schemas and other runtime helpers',
                 'PIT/bridge/Studio custom outputs', 'procedures/sequences/tasks',
-                'satellite parent lineage and column transformation expressions'],
+                'column transformation expressions'],
             'deployment_verified': False,
             'object_type_basis': 'Standard SQL Snowflake core objects: base tables plus generated BV views; custom DDL not parsed.',
             'complete_for_all_snowflake_objects': False, 'file_sha256': files,
@@ -969,13 +1303,86 @@ def run_inventory(args, out, make_api):
             'release_history': history['counts'] if history else None, 'review_objects': len(result['review'])}
 
 
+def parse_target(text):
+    """--target DATA_VAULT[:RELEASE[:DATABASE]] -> (data vault, release number or 'latest', database or None)."""
+    parts = [part.strip() for part in text.split(':')]
+    if not parts[0] or len(parts) > 3:
+        raise InventoryError(f'--target {text!r}: expected DATA_VAULT[:RELEASE[:DATABASE]].')
+    release = parts[1] if len(parts) > 1 and parts[1] else 'latest'
+    database = parts[2] if len(parts) > 2 and parts[2] else None
+    return parts[0], release, database
+
+
+def run_batch(args, out, make_api):
+    """One inventory per --target into <out>/<data vault>_R<release>/, plus <out>/combined/ with each CSV
+    stacked across targets (rows carry CONTEXT_FIELDS, so they stay distinguishable).
+
+    Everything is built in a staging directory and published only when every target succeeds.
+    """
+    output = Path(out).resolve()
+    if output.exists():
+        raise InventoryError('Output directory already exists; choose a new directory to avoid mixing runs.')
+    output.parent.mkdir(parents=True, exist_ok=True)
+    targets = [parse_target(t) for t in args.target]
+    summaries = []
+    with tempfile.TemporaryDirectory(prefix='.vs-inventory-batch-', dir=output.parent) as staging:
+        stage = Path(staging)
+        for vault, release, database in targets:
+            run_args = argparse.Namespace(**vars(args))
+            run_args.target = None
+            run_args.dv_id = run_args.dv_vs_id = run_args.release_name = None
+            run_args.bv_vs_id = run_args.bv_release_name = None
+            run_args.data_vault, run_args.release_number = vault, release
+            run_args.database = database if database is not None else args.database
+            run_args.bdv_database = args.bdv_database
+            folder = stage / '.pending'
+            summary = run_inventory(run_args, folder, make_api)
+            manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
+            context = manifest['context']
+            name = re.sub(r'[^A-Za-z0-9_.-]+', '_', f'{context["data_vault_name"]}_R{context["dv_release_number"]}')
+            if (stage / name).exists():
+                raise InventoryError(f'--target: {name} is selected twice.')
+            os.rename(folder, stage / name)
+            summaries.append({'folder': name, 'context': context, 'expected_objects': summary['expected_objects'],
+                              'review_objects': summary['review_objects'], 'counts': summary['counts'],
+                              'release_history': summary['release_history']})
+        combined = stage / 'combined'
+        combined.mkdir()
+        # The field dictionary describes the API, not the release, so it is not stacked.
+        names = sorted({p.name for s in summaries for p in (stage / s['folder']).glob('*.csv')} - {'field_dictionary.csv'})
+        for filename in names:
+            fields, rows = None, []
+            for s in summaries:
+                path = stage / s['folder'] / filename
+                if not path.exists():
+                    continue
+                with path.open(encoding='utf-8', newline='') as handle:
+                    reader = csv.DictReader(handle)
+                    if fields is not None and reader.fieldnames != fields:
+                        raise InventoryError(f'{filename}: columns differ between targets.')
+                    fields = reader.fieldnames
+                    rows.extend(reader)
+            csv_file(combined / filename, rows, fields)
+        batch = {'finished_at': utc_now(), 'targets': summaries,
+                 'combined_files': {f: digest((combined / f).read_bytes()) for f in names}}
+        (stage / 'batch_manifest.json').write_text(json.dumps(batch, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        if output.exists():
+            raise InventoryError('Output directory appeared during collection; choose another destination.')
+        os.rename(stage, output)
+    return {'output': output, 'targets': summaries}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--project', help='Exact VaultSpeed project name')
     parser.add_argument('--data-vault', help='Exact Data Vault name within the project')
     parser.add_argument('--dv-id', type=int, help='Advanced alternative to --project and --data-vault')
-    release = parser.add_mutually_exclusive_group(required=True)
-    release.add_argument('--release-number', help='Visible DV release number')
+    parser.add_argument('--target', action='append',
+                        help='Batch mode, repeatable: DATA_VAULT[:RELEASE[:DATABASE]] within --project. RELEASE is '
+                             'a visible release number or "latest" (the default). One folder per target plus '
+                             'combined/ with every CSV stacked.')
+    release = parser.add_mutually_exclusive_group()
+    release.add_argument('--release-number', help='Visible DV release number, or "latest"')
     release.add_argument('--release-name', help='Exact visible DV release name')
     release.add_argument('--dv-vs-id', type=int)
     bv_release = parser.add_mutually_exclusive_group()
@@ -1000,8 +1407,17 @@ def main(argv=None):
     parser.add_argument('--release-history', action='store_true',
                         help='Also write object_history.csv: every object name in any release of this Data Vault, '
                              'with first/last release seen (one catalog request per release)')
+    parser.add_argument('--layers', help=f'Comma-separated layers to write ({",".join(LAYERS)}; default all). '
+                                         'The manifest counts still cover the whole release.')
     args = parser.parse_args(argv)
-    if args.dv_id is None and (not args.project or not args.data_vault):
+    if args.target:
+        if not args.project or args.data_vault or args.dv_id is not None or args.snapshot_dir:
+            parser.error('--target needs --project and cannot be combined with --data-vault, --dv-id or --snapshot-dir.')
+        if args.release_number or args.release_name or args.dv_vs_id or args.bv_vs_id or args.bv_release_name:
+            parser.error('With --target, give each release inside the target (DATA_VAULT:RELEASE).')
+    elif not (args.release_number or args.release_name or args.dv_vs_id is not None):
+        parser.error('Supply one of --release-number, --release-name or --dv-vs-id (or use --target).')
+    elif args.dv_id is None and (not args.project or not args.data_vault):
         parser.error('Supply --project and --data-vault (or advanced --dv-id).')
     if args.dv_id is not None and (args.project is not None or args.data_vault is not None):
         parser.error('--dv-id cannot be combined with --project or --data-vault.')
@@ -1015,6 +1431,14 @@ def main(argv=None):
                 return SnapshotAPI(args.snapshot_dir)
             base, token = credentials(args)
             return LiveAPI(base, token, raw_dir, args.page_size, args.workers)
+        if args.target:
+            batch = run_batch(args, args.out, make_api)
+            for t in batch['targets']:
+                c = t['context']
+                print(f'{t["folder"]}: {t["expected_objects"]} expected objects, {t["review_objects"]} to review '
+                      f'(DV release {c["dv_release_number"]}, BV release {c["bv_release_name"]} #{c["bv_release_number"]})')
+            print(f'Wrote {len(batch["targets"])} inventories and combined CSVs to {batch["output"]}')
+            return 0
         summary = run_inventory(args, args.out, make_api)
         print(f'Wrote {summary["expected_objects"]} expected modeled objects to {summary["output"]}')
         print(json.dumps(summary['counts'], sort_keys=True))

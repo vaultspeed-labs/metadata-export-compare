@@ -24,8 +24,8 @@ def fixture():
                 'tab_src_dv_id_orig': original_id, 'tab_dv_id_orig': original_id + 1000,
                 'hub_tab_elements_id': original_id + 2000}
     data = {
-        'release': {'dv_id': 1, 'dv_vs_id': 10, 'vs_dv_number': '7', 'vs_dv_name': 'Release Seven'},
-        'bv_release': {'dv_id': 1, 'dv_vs_id': 10, 'bv_vs_id': 30, 'bv_vs_name': 'init'},
+        'release': {'dv_id': 1, 'dv_vs_id': 10, 'vs_dv_number': '7', 'vs_dv_name': 'Release Seven', 'dv_name': 'Vault A'},
+        'bv_release': {'dv_id': 1, 'dv_vs_id': 10, 'bv_vs_id': 30, 'bv_vs_name': 'init', 'bv_vs_number': 3},
         'parameters': [{'parameter_code': 'SCHEMA_FL', 'parameter_value': 'RDV'},
                        {'parameter_code': 'SCHEMA_BV', 'parameter_value': 'BDV'}],
         'catalog': [obj('H_GROUP', 100, 'Hubs'), obj('SH_CURRENT', 101, 'Satellites'),
@@ -174,6 +174,19 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(members[1]['resolution'], 'no_current_source_hub_match')
         self.assertNotEqual(members[0]['tab_src_dv_id_orig'], members[1]['tab_src_dv_id_orig'])
 
+    def test_new_member_and_new_overview_object_count_as_current(self):
+        self.data['groups'][0]['hubs'][0]['status'] = 'N'  # new in this release, like E
+        self.data['overview'][2]['status'] = 'N'  # R_NO_VIEW
+        result = self.build()
+        self.assertEqual([m['status'] for m in result['members']], ['N', 'D'])
+        self.assertIn('R_NO_VIEW', {r['object_name'] for r in result['objects']})
+        self.assertFalse([r for r in result['review'] if r['category'] == 'overview_status'])
+
+    def test_unknown_member_status_aborts(self):
+        self.data['groups'][0]['hubs'][0]['status'] = 'X'
+        with self.assertRaisesRegex(inv.InventoryError, "'X'"):
+            self.build()
+
     def test_unresolved_E_member_aborts(self):
         self.hubs.clear()
         with self.assertRaises(inv.InventoryError):
@@ -204,6 +217,36 @@ class MappingTests(unittest.TestCase):
         edges = self.build()['dependencies']
         edge = next(e for e in edges if e['relationship'] == 'link_references_hub')
         self.assertEqual((edge['parent_schema'], edge['dependent_schema']), ('RDV', 'BDV'))
+
+    def test_relationships_carry_ids_of_both_ends(self):
+        edges = {(e['parent_object'], e['dependent_object']): e for e in self.build()['dependencies']}
+        view = edges[('H_GROUP', 'H_ALIAS')]
+        self.assertEqual(view['relationship'], 'business_view_of')
+        self.assertEqual((view['parent_tab_dv_vs_id'], view['parent_tab_dv_business_view_id']), (100, ''))
+        self.assertEqual((view['dependent_tab_dv_vs_id'], view['dependent_tab_dv_business_view_id']), (100, 200))
+        link = edges[('H_GROUP', 'LAS_CROSS')]
+        self.assertEqual((link['parent_tab_dv_vs_id'], link['dependent_tab_dv_vs_id']), (100, 102))
+
+    def test_base_tables_list_their_bdv_views(self):
+        rows = {r['object_name']: r for r in self.build()['objects']}
+        self.assertEqual(rows['H_GROUP']['bdv_view_names'], 'H_ALIAS')
+        self.assertEqual(rows['R_NO_VIEW']['bdv_view_names'], '')
+        self.assertEqual(rows['LAS_CROSS']['bdv_view_names'], 'VIEW_LAS_CROSS')
+        self.assertEqual(rows['H_ALIAS']['bdv_view_names'], '')  # views themselves leave it blank
+
+    def test_group_members_carry_the_group_hub_object_id(self):
+        members = self.build()['members']
+        self.assertTrue(all(m['tab_dv_vs_id'] == m['group_tab_dv_vs_id'] == 100 for m in members))
+
+    def test_blocked_object_with_generated_view_is_reviewed_not_fatal(self):
+        self.data['overview'][0]['status'] = 'D'  # H_GROUP, which has the generated view H_ALIAS
+        self.data['groups'] = []
+        result = self.build()
+        names = {r['object_name'] for r in result['objects']}
+        self.assertFalse({'H_GROUP', 'H_ALIAS'} & names)
+        categories = {(r['category'], r['object_name']) for r in result['review']}
+        self.assertIn(('blocked_object_with_generated_view', 'H_GROUP'), categories)
+        self.assertIn(('business_view_on_blocked_object', 'H_ALIAS'), categories)
 
     def test_optional_database_leaves_names_blank(self):
         self.args.database = None
@@ -328,6 +371,7 @@ def lineage_fixture():
         '/source/sdvv/relationships/704': fk(700, 701),
         '/source/sdvv/relationships/705': fk(707, 701),
         '/source/sdvv/relationships/702': fk(707),
+        '/source/sdvv/relationships/703': fk(701),
         '/parameters/10/project': naming_parameters(),
     }
     return data, routes
@@ -373,7 +417,29 @@ class LineageTests(unittest.TestCase):
         self.assertEqual(lineage['counts']['resolution_rules'], {
             'hub_group_member': 2, 'overview_id': 2, 'overview_id_name_tokens': 1,
             'link_member_hub_set': 1, 'satellite_parent': 1})
-        self.assertFalse([r for r in result['review'] if r['category'] != 'catalog_only_definition'])
+        self.assertFalse([r for r in result['review'] if r['category'] != 'release_object_not_generated'])
+
+    def test_satellite_of_rows_join_to_expected_objects(self):
+        rows, lineage, result = self.build()
+        sats = {r['dependent_object']: r for r in result['dependencies'] if r['relationship'] == 'satellite_of'}
+        self.assertEqual({k: v['parent_object'] for k, v in sats.items()},
+                         {'SH_GROUP_SRC': 'H_GROUP', 'SH_B_A_SRC': 'H_OTHER', 'SLAS_OTHER_GROUP_SRC': 'LAS_OTHER_GROUP'})
+        self.assertEqual(sats['SH_B_A_SRC']['parent_tab_dv_vs_id'], 101)
+        self.assertEqual(sats['SH_B_A_SRC']['dependent_tab_dv_vs_id'], 103)
+        self.assertEqual(lineage['counts']['satellite_of'], 3)
+        self.assertEqual(lineage['counts']['satellites_without_parent'], 0)
+
+    def test_ambiguous_satellite_parent_goes_to_review(self):
+        data, routes = lineage_fixture()
+        routes['/source/sdvv/relationships/703'] = [{'constraint_type': 'R', 'r_tab_src_dv_vs_id': p} for p in (701, 700)]
+        api = RouteAPI(routes)
+        result = inv.transform(api, data, argparse.Namespace(dv_id=1, database=None, bdv_database=None,
+                                                            rdv_schema=None, bdv_schema=None))
+        inv.source_lineage(api, data, result)
+        review = [r for r in result['review'] if r['category'] == 'satellite_parent_ambiguous']
+        self.assertEqual([r['object_name'] for r in review], ['SH_B_A_SRC'])
+        self.assertNotIn('SH_B_A_SRC', {r['dependent_object'] for r in result['dependencies']
+                                        if r['relationship'] == 'satellite_of'})
 
     def test_grouped_hub_lists_every_member_source(self):
         rows, _, _ = self.build()
@@ -449,7 +515,6 @@ class NamingParameterTests(unittest.TestCase):
     def test_unknown_prefix_leaves_name_rules_unresolved(self):
         data, routes = lineage_fixture()
         routes['/parameters/10/project'] = [r for r in naming_parameters() if not r['parameter_code'].startswith('SAT_')]
-        routes['/source/sdvv/relationships/703'] = []  # fetched once the name-token rule no longer resolves it
         api = RouteAPI(routes)
         result = inv.transform(api, data, argparse.Namespace(dv_id=1, database=None, bdv_database=None,
                                                             rdv_schema=None, bdv_schema=None))
@@ -461,7 +526,7 @@ class NamingParameterTests(unittest.TestCase):
 
 class ReleaseHistoryTests(unittest.TestCase):
     """Three releases numbered as text ('2' < '10' < '10.1'); release '10' is selected."""
-    def build(self):
+    def build(self, ids=None, extra_routes=None, members=(), project_parameters=None):
         hub, sat = 'Hubs', 'Satellites on Hubs'
         def obj(name, oid, kind=hub):
             return {'table_name': name, 'tab_dv_vs_id': oid, 'object_type': kind}
@@ -481,16 +546,17 @@ class ReleaseHistoryTests(unittest.TestCase):
             '/business-vault/20/business-views': [view('H_OLD_VIEW', 30), view('H_DISABLED', 31, generate=False)],
             '/business-vault/21/business-views': [view('H_KEEP_VIEW', 32)],
         }
-        data = {'release': releases[2], 'object_types': [
-            {'tab_type_id': 2, 'tab_type_desc': hub, 'layer_type_short_name': 'FL'},
-            {'tab_type_id': 3, 'tab_type_desc': sat, 'layer_type_short_name': 'FL'}]}
+        routes.update(extra_routes or {})
+        data = {'release': releases[2], 'object_ids': ids, 'project_parameters': project_parameters, 'object_types': [
+            {'tab_type_id': 2, 'tab_type': 'HUB', 'tab_type_desc': hub, 'layer_type_short_name': 'FL'},
+            {'tab_type_id': 3, 'tab_type': 'SAT', 'tab_type_desc': sat, 'layer_type_short_name': 'FL'}]}
         expected = [{'schema_name': 'RDV', 'object_name': 'H_KEEP', 'object_type': 'BASE TABLE', 'layer': 'RDV',
-                     'vaultspeed_type': hub},
+                     'vaultspeed_type': hub, 'tab_dv_id': 900 if ids else ''},
                     {'schema_name': 'BDV', 'object_name': 'H_KEEP_VIEW', 'object_type': 'VIEW', 'layer': 'BDV',
                      'vaultspeed_type': 'Business View Hubs'},
                     {'schema_name': 'FMC', 'object_name': 'LOAD_CYCLE_INFO', 'object_type': 'BASE TABLE',
                      'layer': 'FMC', 'vaultspeed_type': 'BVLCI'}]
-        result = {'objects': expected, 'schemas': {'RDV': 'RDV', 'BDV': 'BDV', 'FMC': 'FMC'}}
+        result = {'objects': expected, 'members': list(members), 'schemas': {'RDV': 'RDV', 'BDV': 'BDV', 'FMC': 'FMC'}}
         history = inv.release_history(RouteAPI(routes), data, result)
         return history, {(r['schema_name'], r['object_name']): r for r in history['rows']}
 
@@ -505,6 +571,51 @@ class ReleaseHistoryTests(unittest.TestCase):
             ('RDV', 'H_NEW'): 'absent_seen_in_later_release_only'})
         self.assertEqual(history['counts']['releases'], 3)
         self.assertEqual(history['counts']['bv_releases'], 2)
+
+    def test_stable_ids_mark_renamed_and_retired_hubs(self):
+        current = {'H_KEEP': {'tab_dv_id': 900, 'status': 'E', 'type': 'HUB'},
+                   'H_RETIRED': {'tab_dv_id': 902, 'status': 'D', 'type': 'HUB'}}
+        # H_OLD was last seen in release '2' (dv_vs_id 10) under the id H_KEEP has now.
+        older = {'/data-vault/10/hubs': [{'hub_table_name': 'H_OLD', 'tab_dv_id': 900, 'status': 'E'}],
+                 '/data-vault/10/naming/lnks': [], '/data-vault/10/naming/lnds': [],
+                 '/data-vault/10/naming/nhls': [], '/data-vault/10/hub-groups': []}
+        history, rows = self.build(current, older)
+        self.assertEqual((rows[('RDV', 'H_OLD')]['history_status'], rows[('RDV', 'H_OLD')]['related_object']),
+                         ('renamed', 'H_KEEP'))
+        self.assertEqual(rows[('RDV', 'H_OLD')]['tab_dv_id'], 900)
+        retired = rows[('RDV', 'H_RETIRED')]
+        self.assertEqual((retired['history_status'], retired['vaultspeed_type'], retired['release_count']),
+                         ('retired_in_place', 'Hubs', 0))
+        self.assertEqual(rows[('RDV', 'SH_GONE')]['history_status'], 'absent_seen_in_earlier_release')
+
+    def test_merged_source_hubs_and_satellites_of_retired_hubs(self):
+        current = {'H_KEEP': {'tab_dv_id': 900, 'status': 'E', 'type': 'HUB'},
+                   'H_GO': {'tab_dv_id': 902, 'status': 'D', 'type': 'HUB'},
+                   'H_GO_ON': {'tab_dv_id': 903, 'status': 'E', 'type': 'HUB'}}
+        extra = {'/data-vaults/release/10/objects': [
+            {'table_name': n, 'tab_dv_vs_id': i, 'object_type': t} for n, i, t in (
+                ('H_KEEP', 1, 'Hubs'), ('H_OLD', 2, 'Hubs'), ('SH_GONE', 3, 'Satellites on Hubs'),
+                ('SH_GO_SRC', 8, 'Satellites on Hubs'), ('SH_GO_ON_SRC', 9, 'Satellites on Hubs'))]}
+        extra.update({f'/data-vault/10/{e}': [] for e in ('hubs', 'naming/lnks', 'naming/lnds', 'naming/nhls', 'hub-groups')})
+        params = [{'parameter_code': f'{c}_TABLE_PREFIX', 'parameter_value': v} for c, v in (('HUB', 'H'), ('SAT', 'SH'))]
+        history, rows = self.build(current, extra, members=[{'original_hub_name': 'H_OLD', 'group_hub_name': 'H_KEEP'}],
+                                   project_parameters=params)
+        self.assertEqual((rows[('RDV', 'H_OLD')]['history_status'], rows[('RDV', 'H_OLD')]['related_object']),
+                         ('merged_into_group', 'H_KEEP'))
+        self.assertEqual((rows[('RDV', 'SH_GO_SRC')]['history_status'], rows[('RDV', 'SH_GO_SRC')]['related_object']),
+                         ('retired_in_place_inferred', 'H_GO'))
+        # A current hub with a longer matching name owns the satellite, so it is not inferred retired.
+        self.assertEqual(rows[('RDV', 'SH_GO_ON_SRC')]['history_status'], 'absent_seen_in_earlier_release')
+
+    def test_retired_hubs_and_links_go_to_review(self):
+        data, hubs = fixture()
+        data['object_ids'] = {'H_GROUP': {'tab_dv_id': 400, 'status': 'E', 'type': 'HUB'},
+                              'H_GONE': {'tab_dv_id': 401, 'status': 'D', 'type': 'HUB'}}
+        result = inv.transform(FakeAPI(hubs), data, arguments())
+        retired = [r for r in result['review'] if r['category'] == 'retired_in_place']
+        self.assertEqual([(r['object_name'], r['object_id']) for r in retired], [('H_GONE', 401)])
+        rows = {r['object_name']: r for r in result['objects']}
+        self.assertEqual((rows['H_GROUP']['tab_dv_id'], rows['H_ALIAS']['tab_dv_id']), (400, 400))
 
     def test_releases_are_ordered_numerically_not_as_text(self):
         _, rows = self.build()
@@ -592,6 +703,73 @@ class CollectionTests(unittest.TestCase):
             self.assertFalse((root / 'older/object_sources.csv').exists())
             for filename, checksum in manifest['file_sha256'].items():
                 self.assertEqual(inv.digest((root / 'out' / filename).read_bytes()), checksum)
+
+    def test_every_csv_leads_with_release_context(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data, hubs = fixture()
+            save_snapshot(root / 'snapshot', data, hubs)
+            args = ['--dv-id', '1', '--release-number', '7', '--database', 'DB',
+                    '--snapshot-dir', str(root / 'snapshot'), '--out', str(root / 'out')]
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(inv.main(args), 0)
+            context = ['Vault A', '1', '7', '10', 'init', '3', '30']
+            for path in (root / 'out').glob('*.csv'):
+                with path.open() as handle:
+                    reader = csv.reader(handle)
+                    header = next(reader)
+                    if path.name == 'field_dictionary.csv':
+                        self.assertEqual(header, inv.FIELD_FIELDS)
+                        continue
+                    self.assertEqual(header[:7], inv.CONTEXT_FIELDS, path.name)
+                    self.assertEqual(len(header), len(set(header)), path.name)
+                    for row in reader:
+                        self.assertEqual(row[:7], context, path.name)
+            with (root / 'out/field_dictionary.csv').open() as handle:
+                fields = {(r['endpoint'], r['field']): r for r in csv.DictReader(handle)}
+            self.assertEqual(fields[('/data-vault/{id}/hub-groups', 'hubs[].status')]['exported_as'],
+                             'hub_group_members.status')
+            self.assertIn(('/data-vaults/release/{id}/objects', 'tab_dv_vs_id'), fields)
+
+    def test_layers_option_drops_fmc_rows_but_keeps_manifest_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data, hubs = fixture()
+            save_snapshot(root / 'snapshot', data, hubs)
+            args = ['--dv-id', '1', '--release-number', '7', '--snapshot-dir', str(root / 'snapshot'),
+                    '--layers', 'rdv,BDV', '--out', str(root / 'out')]
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(inv.main(args), 0)
+                self.assertEqual(inv.main(args[:-4] + ['--layers', 'STG', '--out', str(root / 'bad')]), 1)
+            with (root / 'out/expected_objects.csv').open() as handle:
+                layers = {r['layer'] for r in csv.DictReader(handle)}
+            self.assertEqual(layers, {'RDV', 'BDV'})
+            manifest = json.loads((root / 'out/manifest.json').read_text())
+            self.assertEqual((manifest['expected_objects'], manifest['expected_objects_written']), (12, 7))
+            self.assertEqual(manifest['layers_written'], ['RDV', 'BDV'])
+
+    def test_batch_writes_one_folder_per_target_and_combined_csvs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data, hubs = fixture()
+            save_snapshot(root / 'snapshot', data, hubs)
+            args = argparse.Namespace(project='Project A', target=['Vault A:latest:DEV_DB'], database=None,
+                                      bdv_database=None, rdv_schema=None, bdv_schema=None, snapshot_dir=None,
+                                      no_derived_objects=False, no_source_lineage=False, release_history=False,
+                                      layers=None)
+            batch = inv.run_batch(args, root / 'out', lambda raw: inv.SnapshotAPI(root / 'snapshot'))
+            self.assertEqual([t['folder'] for t in batch['targets']], ['Vault_A_R7'])
+            self.assertTrue((root / 'out/Vault_A_R7/expected_objects.csv').exists())
+            with (root / 'out/combined/expected_objects.csv').open() as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(len(rows), 12)
+            self.assertEqual({(r['data_vault_name'], r['dv_release_number'], r['database_name']) for r in rows
+                              if r['layer'] == 'RDV'}, {('Vault A', '7', 'DEV_DB')})
+            self.assertFalse((root / 'out/combined/field_dictionary.csv').exists())
+            args.target = ['Vault A:7', 'Vault A:latest']  # the same release twice
+            with self.assertRaises(inv.InventoryError):
+                inv.run_batch(args, root / 'twice', lambda raw: inv.SnapshotAPI(root / 'snapshot'))
+            self.assertFalse((root / 'twice').exists())
 
     def test_cli_failed_mapping_does_not_publish_partial_inventory(self):
         with tempfile.TemporaryDirectory() as tmp:

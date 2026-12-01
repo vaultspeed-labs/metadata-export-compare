@@ -145,7 +145,9 @@ You are asked for credentials the first time you pick a task that calls the API;
 5. Database label   — optional; only written to the output columns
 6. Source lineage   — on by default; adds GET requests for each source's definitions (seconds
                       for a small project, a few minutes for a large one)
-7. Output folder    — defaults to exports/inventory_<data vault>_<release>_<timestamp>
+7. Release history  — on by default; one request per release, for retired, removed and renamed objects
+8. Layers           — RDV and BDV, or RDV, BDV and FMC
+9. Output folder    — defaults to exports/inventory_<data vault>_<release>_<timestamp>
 ```
 
 A spinner shows the API calls as they run, and a summary panel shows the object counts and where the files were written. The result is the same as running `vaultspeed_inventory.py` from the command line (see [Snowflake inventory](#snowflake-inventory)).
@@ -237,10 +239,14 @@ Each run writes a new folder (an existing folder is never overwritten), and only
 | `expected_objects.csv` | **Main output.** One row per expected table or view: schema, name, type, layer, why it is expected, and the source tables feeding it |
 | `object_sources.csv` | One row per object and source table, with the rule that matched them |
 | `hub_group_members.csv` | Original source hubs mapped to the grouped hubs that replace them |
-| `object_relationships.csv` | Business view → underlying table, and link → hub dependencies |
-| `review_objects.csv` | Definitions found in VaultSpeed that are not expected objects, for investigation |
+| `object_relationships.csv` | Business view → underlying table, hub → link, and hub or link → satellite, with the ids of both ends |
+| `review_objects.csv` | Definitions found in VaultSpeed that are not expected objects (including hubs and links retired in place), for investigation |
+| `object_history.csv` | With `--release-history`: every object name in any release, with its status against this one (retired, renamed, removed) |
+| `field_dictionary.csv` | Every field the API returned, and which CSV column it feeds |
 | `source_overview_names.csv` | Source-oriented overview names that differ from generated names (information only) |
 | `manifest.json`, `raw/` | Release context, limits, and the API snapshot for reproducing the run offline |
+
+Every CSV starts with the Data Vault name and the DV and BV release numbers, so runs can be stacked. `--target DATA_VAULT[:RELEASE[:DATABASE]]` (repeatable) writes one inventory per Data Vault and release plus combined CSVs, for example one per environment; see [docs/vaultspeed-inventory.md](docs/vaultspeed-inventory.md#several-data-vaults-or-releases-in-one-run).
 
 The module uses the Python standard library only, so it can run without `pip install` and can be uploaded on its own as a Snowflake stored procedure import. Keep it that way: it must not import anything from the rest of this repository.
 
