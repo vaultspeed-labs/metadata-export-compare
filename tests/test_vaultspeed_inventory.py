@@ -526,7 +526,7 @@ class NamingParameterTests(unittest.TestCase):
 
 class ReleaseHistoryTests(unittest.TestCase):
     """Three releases numbered as text ('2' < '10' < '10.1'); release '10' is selected."""
-    def build(self, ids=None, extra_routes=None, members=(), project_parameters=None):
+    def build(self, ids=None, extra_routes=None, members=(), project_parameters=None, extra_expected=()):
         hub, sat = 'Hubs', 'Satellites on Hubs'
         def obj(name, oid, kind=hub):
             return {'table_name': name, 'tab_dv_vs_id': oid, 'object_type': kind}
@@ -556,6 +556,8 @@ class ReleaseHistoryTests(unittest.TestCase):
                      'vaultspeed_type': 'Business View Hubs'},
                     {'schema_name': 'FMC', 'object_name': 'LOAD_CYCLE_INFO', 'object_type': 'BASE TABLE',
                      'layer': 'FMC', 'vaultspeed_type': 'BVLCI'}]
+        expected += [{'schema_name': 'RDV', 'object_name': n, 'object_type': 'BASE TABLE', 'layer': 'RDV',
+                      'vaultspeed_type': sat, 'tab_dv_id': ''} for n in extra_expected]
         result = {'objects': expected, 'members': list(members), 'schemas': {'RDV': 'RDV', 'BDV': 'BDV', 'FMC': 'FMC'}}
         history = inv.release_history(RouteAPI(routes), data, result)
         return history, {(r['schema_name'], r['object_name']): r for r in history['rows']}
@@ -607,6 +609,23 @@ class ReleaseHistoryTests(unittest.TestCase):
         # A current hub with a longer matching name owns the satellite, so it is not inferred retired.
         self.assertEqual(rows[('RDV', 'SH_GO_ON_SRC')]['history_status'], 'absent_seen_in_earlier_release')
 
+    def test_satellites_of_renamed_hubs_are_inferred_from_the_new_name(self):
+        current = {'H_KEEP': {'tab_dv_id': 900, 'status': 'E', 'type': 'HUB'}}
+        extra = {'/data-vaults/release/10/objects': [
+            {'table_name': n, 'tab_dv_vs_id': i, 'object_type': t} for n, i, t in (
+                ('H_KEEP', 1, 'Hubs'), ('H_OLD', 2, 'Hubs'),
+                ('SH_OLD_SRC', 3, 'Satellites on Hubs'), ('SH_OLD_GONE', 4, 'Satellites on Hubs'))]}
+        extra.update({f'/data-vault/10/{e}': [] for e in ('naming/lnks', 'naming/lnds', 'naming/nhls', 'hub-groups')})
+        extra['/data-vault/10/hubs'] = [{'hub_table_name': 'H_OLD', 'tab_dv_id': 900, 'status': 'E'}]
+        params = [{'parameter_code': f'{c}_TABLE_PREFIX', 'parameter_value': v} for c, v in (('HUB', 'H'), ('SAT', 'SH'))]
+        _, rows = self.build(current, extra, project_parameters=params, extra_expected=['SH_KEEP_SRC'])
+        self.assertEqual((rows[('RDV', 'H_OLD')]['history_status'], rows[('RDV', 'H_OLD')]['related_object']),
+                         ('renamed', 'H_KEEP'))
+        self.assertEqual((rows[('RDV', 'SH_OLD_SRC')]['history_status'], rows[('RDV', 'SH_OLD_SRC')]['related_object']),
+                         ('renamed_inferred', 'SH_KEEP_SRC'))
+        # No current satellite named after the new hub: nothing to link, so it stays a removed object.
+        self.assertEqual(rows[('RDV', 'SH_OLD_GONE')]['history_status'], 'absent_seen_in_earlier_release')
+
     def test_retired_hubs_and_links_go_to_review(self):
         data, hubs = fixture()
         data['object_ids'] = {'H_GROUP': {'tab_dv_id': 400, 'status': 'E', 'type': 'HUB'},
@@ -629,6 +648,29 @@ class ReleaseHistoryTests(unittest.TestCase):
         _, rows = self.build()
         self.assertIn(('BDV', 'H_OLD_VIEW'), rows)
         self.assertNotIn(('BDV', 'H_DISABLED'), rows)
+
+
+class DeltaGenerationTests(unittest.TestCase):
+    def test_delta_generations_of_the_project_confirm_backup_suffixes(self):
+        records = [
+            {'generation_id': 3464, 'deploy_type': 'COMP', 'dv_id': 1, 'dv_name': 'VAULT_DEV', 'project_id': 23,
+             'generation_time': '2026-10-27T18:04:17Z', 'delta_indentifier': 809, 'generation_info': 'R1 to R2'},
+            {'generation_id': 535, 'deploy_type': 'COMP', 'dv_id': 65, 'dv_name': 'VAULT_OLD', 'project_id': 23},
+            {'generation_id': 3472, 'deploy_type': 'DDL', 'dv_id': 1, 'dv_name': 'VAULT_DEV', 'project_id': 23},
+            {'generation_id': 12, 'deploy_type': 'COMP', 'dv_id': 7, 'dv_name': 'OTHER', 'project_id': 99}]
+        data = {'release': {'dv_id': 1}, 'project': None}
+        rows = inv.delta_generations(RouteAPI({'/generations': records}), data)
+        self.assertEqual([(r['backup_suffix'], r['delta_data_vault_name']) for r in rows],
+                         [('_V535', 'VAULT_OLD'), ('_V3464', 'VAULT_DEV')])
+        self.assertEqual((rows[1]['delta_identifier'], rows[1]['generation_info']), (809, 'R1 to R2'))
+
+    def test_snapshot_without_generations_is_optional(self):
+        class Missing:
+            def get(self, path, paginated=True):
+                raise inv.InventoryError('missing')
+        self.assertIsNone(inv.delta_generations(Missing(), {'release': {'dv_id': 1}}, optional=True))
+        with self.assertRaises(inv.InventoryError):
+            inv.delta_generations(Missing(), {'release': {'dv_id': 1}})
 
 
 class CollectionTests(unittest.TestCase):

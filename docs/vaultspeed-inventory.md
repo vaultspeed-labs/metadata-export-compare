@@ -95,6 +95,7 @@ from several runs can be stacked: `data_vault_name`, `dv_id`, `dv_release_number
 | `review_objects.csv` | Objects that are in the release metadata but not expected (see [Review categories](#review-categories)), disabled business views, unmatched source definitions, and `unverified_configuration` settings. |
 | `source_overview_names.csv` | Source-oriented overview names absent from the physical object catalog. Informational records; these names are not added as physical expectations. |
 | `object_history.csv` | With `--release-history` only: every RDV/BDV object name defined by any release of the Data Vault, with first and last release seen and its status against the selected release (see [Release history](#release-history)). |
+| `delta_generations.csv` | Every delta generation (`deploy_type = COMP` in `/generations`) of the Data Vaults in the selected Data Vault's project, with `backup_suffix` (`_V<generation_id>`), the Data Vault it ran for, its time and `generation_info`. A delta that restructures a table renames the old table to `<name>_V<generation_id>` and does not drop it, so this file confirms `_V` backup tables (category E), including backups of tables VaultSpeed has since removed. Other Data Vaults of the project are included because a database can hold backups made by a Data Vault it no longer uses. Omitted when replaying a snapshot taken before this file existed. |
 | `field_dictionary.csv` | Every field each API endpoint returned during the run (not only exported ones), with JSON types, how many records had a value, a sample value, and the CSV column it feeds (`exported_as`, blank if none). Nested lists appear as `parent[].field`. |
 | `manifest.json` | Release identity, schemas, counts, scope limitations, API evidence, and export checksums. |
 | `raw/` | Checksummed API responses and `snapshot.json` for live runs. Allows offline reproduction. |
@@ -256,6 +257,7 @@ removed earlier, D old name):
 | `retired_in_place_inferred` | B | A satellite named after a retired hub or link: the satellite prefix (`SAT_`, `LKS_` or `LDS_TABLE_PREFIX`) followed by the parent's name without its own prefix, with no current hub or link matching the name more closely. Inferred from the name. | The retired parent |
 | `renamed` | D | A hub or link whose `tab_dv_id`, in the last release that listed it, belongs to a current object under another name. | The current name |
 | `merged_into_group` | D | A hub table under a source hub's original name, now loaded into a hub group. | The group hub |
+| `renamed_inferred` | D | A satellite named after the old name of a renamed hub or link, where the current release has a satellite with the same name after the new parent name (for example `SL_CLIENT_AGREEMENT_CLIENT_CLIENT_AGREEMENT_SALESFORCE_CLIENT`, now `SL_CLIENT_AGREEMENT_CLIENT_SALESFORCE_CLIENT`). Inferred from the names; no current hub or link may match the old name more closely. | The current satellite |
 | `in_release_not_expected` | B or review | In the selected release's catalog but not an expected object, and not explained by the statuses above. | |
 | `absent_seen_in_earlier_release` | C (or B) | Not in the selected release; defined by an earlier one. Removed from the model, or a satellite retired on its own. | |
 | `absent_seen_in_later_release_only` | | First defined after the selected release, for example not yet promoted. | |
@@ -264,16 +266,17 @@ removed earlier, D old name):
 The API returns it only for hubs (`/hubs`, `/hub-groups`) and links (`/naming/*`),
 together with each one's status (`E` or `N` current, `D` retired in place). Satellites,
 references and links across sources have neither, so a satellite is only matched
-to a retired parent by its name, and a renamed satellite appears as
-`absent_seen_in_earlier_release`. The release object catalog leaves out most
+to a retired or renamed parent by its name. A satellite retired on its own, or one
+whose name does not follow its parent's, appears as `absent_seen_in_earlier_release`. The release object catalog leaves out most
 retired objects, so they are found through the id endpoints and through the
 earlier releases that still listed them.
 
 For DEV release 164 of a real Data Vault (177 releases), the history listed 15
 retired hubs and links, 16 satellites inferred retired with them, 1 more catalog
 satellite not generated, 9 renames (for example `H_VISION_CARE_SALES_CONTACT`,
-now `H_CONTACT`), 4 source hubs merged into groups (`H_CLIENT_CONTACT` into
-`H_CONTACT`), and 401 other names from earlier releases. The 32 retired objects
+now `H_CONTACT`), 15 satellites of renamed hubs and links, 4 source hubs merged
+into groups (`H_CLIENT_CONTACT` into `H_CONTACT`), and 386 other names from earlier
+releases. The 32 retired objects
 compare with 35 found by querying VaultSpeed's repository directly.
 
 Release numbers are returned as text and are ordered numerically (`99` before
@@ -307,4 +310,4 @@ From the repository root:
 python -m unittest discover -s tests -q
 ```
 
-Tests cover grouping IDs/statuses, layer classification, source/generated naming differences, disabled views, tables without aliases, historical definitions, collisions, optional database labels, pagination, snapshot integrity, failure before publishing partial results, parameter-derived temp and FMC tables (including disabled FMC and unverified settings), each source-lineage rule (including ambiguous candidates left unresolved), table prefixes from parameters, satellite parents, the release context columns and join ids, `--layers`, batch mode, the field dictionary, and every release-history status.
+Tests cover grouping IDs/statuses, layer classification, source/generated naming differences, disabled views, tables without aliases, historical definitions, collisions, optional database labels, pagination, snapshot integrity, failure before publishing partial results, parameter-derived temp and FMC tables (including disabled FMC and unverified settings), each source-lineage rule (including ambiguous candidates left unresolved), table prefixes from parameters, satellite parents, the release context columns and join ids, `--layers`, batch mode, the field dictionary, delta generations, and every release-history status.

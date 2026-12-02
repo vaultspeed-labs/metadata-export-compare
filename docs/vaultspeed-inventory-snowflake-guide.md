@@ -321,7 +321,7 @@ ORDER BY COLLECTED_AT DESC;
 
 `DOCUMENT:tables` holds one array per CSV file of the command-line export
 (`expected_objects`, `object_sources`, `hub_group_members`, `object_relationships`,
-`review_objects`, `object_history`, `source_overview_names`, `field_dictionary`),
+`review_objects`, `object_history`, `delta_generations`, `source_overview_names`, `field_dictionary`),
 with the same column names. The views below flatten the most recent run of each
 Data Vault and release; drop the `LATEST_RUNS` join to see every run.
 
@@ -379,6 +379,19 @@ SELECT RUN_ID,
 FROM TOOLS_DB.VAULTSPEED_QA.INVENTORY_ROWS
 WHERE TABLE_NAME = 'object_history';
 
+-- Delta generations: each _V<generation_id> backup table comes from one of these.
+-- Every run lists the whole project's deltas, so keep one row per generation.
+CREATE OR REPLACE VIEW TOOLS_DB.VAULTSPEED_QA.DELTA_GENERATIONS AS
+SELECT DISTINCT
+       ROW_DATA:generation_id::NUMBER AS GENERATION_ID,
+       ROW_DATA:backup_suffix::VARCHAR AS BACKUP_SUFFIX,
+       ROW_DATA:delta_data_vault_name::VARCHAR AS DELTA_DATA_VAULT_NAME,
+       TRY_TO_TIMESTAMP_NTZ(ROW_DATA:generation_time::VARCHAR) AS GENERATION_TIME,
+       ROW_DATA:deploy_status::VARCHAR AS DEPLOY_STATUS,
+       ROW_DATA:generation_info::VARCHAR AS GENERATION_INFO
+FROM TOOLS_DB.VAULTSPEED_QA.INVENTORY_ROWS
+WHERE TABLE_NAME = 'delta_generations';
+
 -- Retired in place: hubs and links with status D, plus catalog objects the release does not generate.
 CREATE OR REPLACE VIEW TOOLS_DB.VAULTSPEED_QA.RETIRED_OBJECTS AS
 SELECT RUN_ID,
@@ -416,7 +429,8 @@ WITH actual AS (
 ),
 expected AS (SELECT * FROM TOOLS_DB.VAULTSPEED_QA.EXPECTED_OBJECTS WHERE DATA_VAULT_NAME = $DV),
 history AS (SELECT * FROM TOOLS_DB.VAULTSPEED_QA.OBJECT_HISTORY WHERE DATA_VAULT_NAME = $DV),
-retired AS (SELECT DISTINCT OBJECT_NAME FROM TOOLS_DB.VAULTSPEED_QA.RETIRED_OBJECTS WHERE DATA_VAULT_NAME = $DV)
+retired AS (SELECT DISTINCT OBJECT_NAME FROM TOOLS_DB.VAULTSPEED_QA.RETIRED_OBJECTS WHERE DATA_VAULT_NAME = $DV),
+deltas AS (SELECT * FROM TOOLS_DB.VAULTSPEED_QA.DELTA_GENERATIONS)
 SELECT a.SCHEMA_NAME, a.OBJECT_NAME, a.OBJECT_TYPE, a.ROW_COUNT,
        CASE
            WHEN a.OBJECT_NAME LIKE '%\\_DO\\_NOT\\_USE' ESCAPE '\\' THEN '0 already deprecated'
@@ -424,10 +438,16 @@ SELECT a.SCHEMA_NAME, a.OBJECT_NAME, a.OBJECT_TYPE, a.ROW_COUNT,
            WHEN r.OBJECT_NAME IS NOT NULL OR h.HISTORY_STATUS = 'retired_in_place' THEN 'B retired in place'
            WHEN h.HISTORY_STATUS = 'retired_in_place_inferred'
                THEN 'B retired in place with ' || h.RELATED_OBJECT || ' (inferred from the name)'
-           WHEN REGEXP_LIKE(a.OBJECT_NAME, '.*_V[0-9]+(_DELETE)?') THEN 'E delta backup (check the task id)'
+           WHEN d.GENERATION_ID IS NOT NULL
+               THEN 'E delta backup from ' || d.DELTA_DATA_VAULT_NAME || ' delta ' || d.GENERATION_ID
+                    || ' of ' || TO_VARCHAR(d.GENERATION_TIME::DATE)
+           WHEN REGEXP_LIKE(a.OBJECT_NAME, '.*_V[0-9]+(_DELETE)?')
+               THEN 'review: _V suffix without a known delta'
            WHEN a.OBJECT_NAME LIKE 'TMP\\_%' ESCAPE '\\' AND a.SCHEMA_NAME LIKE '%RDV%' THEN 'F migration work table'
            WHEN h.HISTORY_STATUS = 'renamed' THEN 'D old name of ' || h.RELATED_OBJECT
            WHEN h.HISTORY_STATUS = 'merged_into_group' THEN 'D source hub merged into ' || h.RELATED_OBJECT
+           WHEN h.HISTORY_STATUS = 'renamed_inferred'
+               THEN 'D old name of ' || h.RELATED_OBJECT || ' (inferred from the name)'
            WHEN h.HISTORY_STATUS = 'absent_seen_in_earlier_release'
                THEN 'C removed earlier, or B (last in release ' || h.LAST_RELEASE || ')'
            WHEN h.HISTORY_STATUS IS NOT NULL THEN 'review: ' || h.HISTORY_STATUS
@@ -440,15 +460,21 @@ LEFT JOIN expected e ON e.SCHEMA_NAME = a.SCHEMA_NAME AND e.OBJECT_NAME = a.OBJE
 LEFT JOIN history h ON h.SCHEMA_NAME = a.SCHEMA_NAME AND h.OBJECT_NAME = a.OBJECT_NAME
                    AND h.OBJECT_TYPE = a.OBJECT_TYPE
 LEFT JOIN retired r ON r.OBJECT_NAME = a.OBJECT_NAME AND a.OBJECT_TYPE = 'BASE TABLE'
+LEFT JOIN deltas d ON a.OBJECT_TYPE = 'BASE TABLE'
+                  AND d.GENERATION_ID = TRY_TO_NUMBER(REGEXP_SUBSTR(a.OBJECT_NAME, '_V([0-9]+)(_DELETE)?$', 1, 1, 'e', 1))
 ORDER BY CATEGORY, a.SCHEMA_NAME, a.OBJECT_NAME;
 ```
 
 The API gives a retired-in-place status for hubs and links only. Satellites of a
 retired hub or link are matched by name (`retired_in_place_inferred`); a satellite
 retired on its own, or one whose name does not follow its parent's, shows as
-`C removed earlier, or B`: decide from its parent and row counts. Delta backups match by
-name only; Nuno's task-id list is what confirms them, including backups of tables
-VaultSpeed has since removed. The query lists objects; it changes nothing.
+`C removed earlier, or B`: decide from its parent and row counts. Satellites of a
+renamed hub or link are matched to their current name the same way (`renamed_inferred`).
+A delta backup is confirmed when its `_V<number>` is a delta generation of the project,
+including backups of tables VaultSpeed has since removed; the category names the Data
+Vault the delta ran for, which should be this database's own. A `_V` name with no matching
+delta is left for review. Compare a backup's row count with its base table before dropping
+it. The query lists objects; it changes nothing.
 
 Object names are uppercase as VaultSpeed creates them, including business views whose VaultSpeed business name has lowercase letters.
 

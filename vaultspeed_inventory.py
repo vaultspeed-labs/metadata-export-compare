@@ -64,6 +64,8 @@ HISTORY_FIELDS = ['schema_name', 'object_name', 'object_type', 'layer', 'vaultsp
                   'tab_dv_id', 'related_object',
                   'selected_release', 'first_release', 'last_release', 'release_count',
                   'last_dv_vs_id', 'last_object_id']
+DELTA_FIELDS = ['backup_suffix', 'generation_id', 'delta_data_vault_name', 'delta_dv_id', 'generation_time',
+                'delta_identifier', 'deploy_status', 'deploy_time', 'generation_info']
 DEPENDENCY_FIELDS = ['parent_database', 'parent_schema', 'parent_object',
                      'dependent_database', 'dependent_schema', 'dependent_object', 'relationship',
                      'parent_tab_dv_vs_id', 'parent_tab_dv_business_view_id',
@@ -957,8 +959,9 @@ def release_history(api, data, result):
 
     The release object catalog drops objects that no longer have a source ("retired in place")
     and objects removed from the model, so names absent from the selected release but seen in
-    an earlier one are the candidates for retired, removed and renamed objects. The API exposes
-    no stable object id across releases, so renames cannot be linked to their new names here.
+    an earlier one are the candidates for retired, removed and renamed objects. Hubs and links
+    carry a stable id (tab_dv_id) and a status, which identify renames and retired-in-place
+    objects; satellites have neither, so theirs are inferred from their parent's name.
     """
     dv_id, selected = data['release']['dv_id'], data['release']
     releases = sorted(api.get(f'/data-vault/{dv_id}/releases'), key=release_sort_key)
@@ -1082,8 +1085,70 @@ def release_history(api, data, result):
                      'last_release': number[last[1]] if last else '',
                      'release_count': len(positions), 'last_dv_vs_id': last[1] if last else '',
                      'last_object_id': last[2] if last else ''})
+
+    # Satellites of a renamed hub or link: an absent satellite named after the old parent is
+    # inferred to be the old name of the current satellite named the same way after the new
+    # parent. Only inferred when that current satellite exists and no current parent matches the
+    # old name more closely.
+    renamed_heads = []
+    for r in rows:
+        if r['history_status'] != 'renamed':
+            continue
+        for new in r['related_object'].split('; '):
+            code = (current_ids or {}).get(new, {}).get('type')
+            old_head = dict((parent, h) for h, parent in sat_heads([(r['object_name'], code)]))
+            new_head = dict((parent, h) for h, parent in sat_heads([(new, code)]))
+            if r['object_name'] in old_head and new in new_head:
+                renamed_heads.append((old_head[r['object_name']], new_head[new]))
+    current_tables = {r['object_name'] for r in result['objects']
+                      if r['schema_name'] == rdv and r['object_type'] == 'BASE TABLE'}
+    for r in rows:
+        if r['history_status'] != 'absent_seen_in_earlier_release' or r['schema_name'] != rdv \
+                or r['object_type'] != 'BASE TABLE':
+            continue
+        name = r['object_name']
+        match = max(((len(old), new + name[len(old):]) for old, new in renamed_heads if name.startswith(old)),
+                    default=None)
+        rival = max((len(h) for h, _ in current_heads if name.startswith(h)), default=0)
+        if match and match[0] > rival and match[1] in current_tables:
+            r['history_status'], r['related_object'] = 'renamed_inferred', match[1]
     return {'rows': rows, 'counts': {'releases': len(releases), 'bv_releases': len(bv_releases),
                                      'objects': len(rows), 'status': dict(Counter(r['history_status'] for r in rows))}}
+
+
+def delta_generations(api, data, optional=False):
+    """Delta (COMP) generations of every Data Vault in the selected Data Vault's project.
+
+    A delta that restructures a table renames the old table to <name>_V<generation_id> and never
+    drops it, so these rows confirm `_V<n>` backup tables. The project's other Data Vaults are
+    kept because a database can hold backups made by a Data Vault it no longer uses. With
+    `optional`, a snapshot without /generations yields None instead of failing.
+    """
+    try:
+        records = api.get('/generations')
+    except InventoryError:
+        if optional:
+            return None
+        raise
+    if not isinstance(records, list):
+        raise InventoryError('GET /generations: expected a list of records.')
+    dv_id = data['release']['dv_id']
+    projects = {r.get('project_id') for r in records if r.get('dv_id') == dv_id}
+    if data.get('project'):
+        projects.add(data['project']['project_id'])
+    rows = []
+    for r in records:
+        if r.get('deploy_type') != 'COMP' or r.get('project_id') not in projects:
+            continue
+        if not isinstance(r.get('generation_id'), int):
+            raise InventoryError('GET /generations: delta generation without an integer generation_id.')
+        rows.append({'backup_suffix': f'_V{r["generation_id"]}', 'generation_id': r['generation_id'],
+                     'delta_data_vault_name': r.get('dv_name') or '', 'delta_dv_id': r.get('dv_id', ''),
+                     'generation_time': r.get('generation_time') or '',
+                     'delta_identifier': r.get('delta_indentifier', r.get('delta_identifier')) or '',
+                     'deploy_status': r.get('deploy_status') or '', 'deploy_time': r.get('deploy_time') or '',
+                     'generation_info': r.get('generation_info') or ''})
+    return sorted(rows, key=lambda row: row['generation_id'])
 
 
 FIELD_FIELDS = ['endpoint', 'field', 'json_types', 'records', 'non_null', 'sample_value', 'exported_as']
@@ -1102,7 +1167,17 @@ EXPORTED_AS = {
     ('/data-vault/{id}/naming/lnks', 'tab_dv_id'): 'expected_objects.tab_dv_id; object_history.tab_dv_id',
     ('/data-vault/{id}/naming/lnds', 'tab_dv_id'): 'expected_objects.tab_dv_id; object_history.tab_dv_id',
     ('/data-vault/{id}/naming/nhls', 'tab_dv_id'): 'expected_objects.tab_dv_id; object_history.tab_dv_id',
-    ('/data-vault/{id}/overview/objects', 'status'): 'review_objects overview_status',
+    ('/generations', 'generation_id'): 'delta_generations.generation_id, backup_suffix (_V<generation_id>)',
+    ('/generations', 'dv_name'): 'delta_generations.delta_data_vault_name',
+    ('/generations', 'dv_id'): 'delta_generations.delta_dv_id',
+    ('/generations', 'project_id'): 'delta_generations (Data Vaults of the selected project)',
+    ('/generations', 'generation_time'): 'delta_generations.generation_time',
+    ('/generations', 'deploy_status'): 'delta_generations.deploy_status',
+    ('/generations', 'deploy_time'): 'delta_generations.deploy_time',
+    ('/generations', 'deploy_type'): 'delta_generations (COMP rows only)',
+    ('/generations', 'delta_indentifier'): 'delta_generations.delta_identifier',
+    ('/generations', 'generation_info'): 'delta_generations.generation_info',
+    ('/data-vault/{id}/overview/objects', 'status'):'review_objects overview_status',
     ('/data-vault/{id}/overview/objects', 'tab_src_dv_vs_id'): 'source_overview_names.tab_src_dv_vs_id',
     ('/business-vault/{id}/business-views', 'business_name'): 'expected_objects.object_name (views, uppercased)',
     ('/business-vault/{id}/business-views', 'tab_dv_business_view_id'): 'expected_objects.tab_dv_business_view_id',
@@ -1240,7 +1315,10 @@ def build_tables(api, args):
         plain['object_sources'] = (rows['sources'], OBJECT_SOURCE_FIELDS)
     if history:
         plain['object_history'] = (rows['history'], HISTORY_FIELDS)
-    tables = {name: with_context(name, r, f, context) for name, (r, f) in plain.items()}
+    deltas = delta_generations(api, data, optional=isinstance(api, SnapshotAPI))
+    if deltas is not None:
+        plain['delta_generations'] = (deltas, DELTA_FIELDS)
+    tables ={name: with_context(name, r, f, context) for name, (r, f) in plain.items()}
     tables['field_dictionary'] = (FIELD_FIELDS, field_dictionary(api))
     return {'data': data, 'result': result, 'lineage': lineage, 'history': history, 'layers': layers,
             'context': context, 'rows': rows, 'tables': tables}
@@ -1279,6 +1357,8 @@ def run_inventory(args, out, make_api):
             'layers_written': list(layers), 'expected_objects_written': len(rows['objects']),
             'source_lineage': lineage['counts'] if lineage else None,
             'release_history': history['counts'] if history else None,
+            'delta_generations': len(built['tables']['delta_generations'][1])
+                                 if 'delta_generations' in built['tables'] else None,
             'expected_objects': len(result['objects']), 'review_objects': len(result['review']),
             'membership_status_counts': dict(Counter(m['status'] for m in result['members'])),
             'scope': 'Modeled RDV core tables, BV cross-source core tables, generated business view aliases; '

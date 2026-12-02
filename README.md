@@ -242,6 +242,7 @@ Each run writes a new folder (an existing folder is never overwritten), and only
 | `object_relationships.csv` | Business view → underlying table, hub → link, and hub or link → satellite, with the ids of both ends |
 | `review_objects.csv` | Definitions found in VaultSpeed that are not expected objects (including hubs and links retired in place), for investigation |
 | `object_history.csv` | With `--release-history`: every object name in any release, with its status against this one (retired, renamed, removed) |
+| `delta_generations.csv` | Every delta generation of the project's Data Vaults, to confirm `_V<number>` backup tables |
 | `field_dictionary.csv` | Every field the API returned, and which CSV column it feeds |
 | `source_overview_names.csv` | Source-oriented overview names that differ from generated names (information only) |
 | `manifest.json`, `raw/` | Release context, limits, and the API snapshot for reproducing the run offline |
